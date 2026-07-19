@@ -1,0 +1,14 @@
+services:
+  warrenmq:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - warrenmq-data:/var/lib/warrenmq
+    restart: unless-stopped
+
+volumes:
+  warrenmq-data:

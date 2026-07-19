@@ -1,0 +1,17 @@
+[Unit]
+Description=warrenmq AMQP broker
+After=network.target
+
+[Service]
+Type=simple
+User=warrenmq
+Group=warrenmq
+ExecStart=/usr/local/bin/warrenmq -config /etc/warrenmq/mqserver.yaml
+StateDirectory=warrenmq
+Environment=WARRENMQ_LOG_LEVEL=info
+LimitNOFILE=65536
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

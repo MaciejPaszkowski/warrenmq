@@ -1,0 +1,42 @@
+# build artifacts / binaries
+/warrenmq
+/warrenmq-cli
+/mqserver
+/mqcli
+*.exe
+*.test
+*.out
+/dist/
+
+# runtime data directories
+/data/
+/var/
+/tmp/
+*.db
+*.badger
+
+# logs and temp files
+*.log
+*.bak
+*.tmp
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# editors / IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.env
+
+# config backups produced by configure.sh
+configs/*.yaml.bak
