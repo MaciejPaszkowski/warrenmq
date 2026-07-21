@@ -24,7 +24,7 @@ If warrenmq is already running (e.g. in Docker):
 ```bash
 ./loadtest/run.sh --external
 # or with a custom address:
-BROKER_URL=amqp://guest:guest@localhost:5672// ./loadtest/run.sh --external
+BROKER_URL=amqp://guest:guest@localhost:5672/%2F ./loadtest/run.sh --external
 ```
 
 ## Running the script directly
@@ -41,7 +41,7 @@ python3 loadtest/bench.py --json --count 20000 > result.json
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--broker` | `amqp://guest:guest@localhost:5672//` | broker URL |
+| `--broker` | `amqp://guest:guest@localhost:5672/%2F` | broker URL |
 | `--queue` | `loadtest` | queue name |
 | `--count` | 10000 | number of messages to send |
 | `--size` | 64 | payload size in bytes |

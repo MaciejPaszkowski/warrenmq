@@ -22,10 +22,10 @@ type Writer interface {
 
 // Channel is an AMQP channel scoped to a connection.
 type Channel struct {
-	id          uint16
-	w           Writer
-	broker      *broker.Broker
-	log         *slog.Logger
+	id     uint16
+	w      Writer
+	broker *broker.Broker
+	log    *slog.Logger
 
 	mu           sync.Mutex
 	nextDelivery uint64
@@ -34,40 +34,36 @@ type Channel struct {
 	// unacked maps delivery-tag -> {queue, seq, msgID} for ack/nack handling.
 	unacked map[uint64]*unackedRecord
 
-	prefetchCount uint16
-	consumers     map[string]*broker.Consumer
-	confirmMode   bool
-	publishSeq    uint64
+	prefetchCount  uint16
+	prefetchGlobal bool
+	consumers      map[string]*broker.Consumer
+	confirmMode    bool
+	publishSeq     uint64
 }
 
 type unackedRecord struct {
-	queue string
-	seq    uint64
-	msgID  uint64
+	tag         uint64
+	consumerTag string
+	queue       string
+	seq         uint64
+	msgID       uint64
+	deliveries  uint8
 }
 
 // New creates a channel.
 func New(id uint16, w Writer, b *broker.Broker, log *slog.Logger) *Channel {
 	return &Channel{
-		id:       id,
-		w:        w,
-		broker:   b,
-		log:      log,
-		unacked:  make(map[uint64]*unackedRecord),
+		id:        id,
+		w:         w,
+		broker:    b,
+		log:       log,
+		unacked:   make(map[uint64]*unackedRecord),
 		consumers: make(map[string]*broker.Consumer),
 	}
 }
 
 // ID returns the channel id.
 func (c *Channel) ID() uint16 { return c.id }
-
-// NextDeliveryTag returns a monotonically increasing delivery tag.
-func (c *Channel) NextDeliveryTag() uint64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.nextDelivery++
-	return c.nextDelivery
-}
 
 // AckConfirm sends a publisher-confirm Basic.Ack back to the client with
 // the given publish sequence number (only meaningful in confirm mode).
@@ -78,6 +74,32 @@ func (c *Channel) AckConfirm(deliveryTag uint64) {
 	_ = c.w.WriteMethod(c.id, amqp.ClassBasic, amqp.MBasicAck, w.Bytes())
 }
 
+// NackConfirm sends a negative publisher confirmation.
+func (c *Channel) NackConfirm(deliveryTag uint64) {
+	w := amqp.NewWriter()
+	w.WriteUint64(deliveryTag)
+	w.WriteUint8(0)
+	_ = c.w.WriteMethod(c.id, amqp.ClassBasic, amqp.MBasicNack, w.Bytes())
+}
+
+// EnableConfirm enables publisher confirms for this channel.
+func (c *Channel) EnableConfirm() {
+	c.mu.Lock()
+	c.confirmMode = true
+	c.mu.Unlock()
+}
+
+// BeginPublish returns the next publisher sequence when confirms are enabled.
+func (c *Channel) BeginPublish() (uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.confirmMode {
+		return 0, false
+	}
+	c.publishSeq++
+	return c.publishSeq, true
+}
+
 // Deliver sends a Basic.Deliver followed by content header + body frames.
 func (c *Channel) Deliver(consumerTag string, deliveryTag uint64, redelivered bool, exchange, routingKey string, props *amqp.MessageProperties, body []byte) error {
 	if c.closed.Load() {
@@ -86,6 +108,9 @@ func (c *Channel) Deliver(consumerTag string, deliveryTag uint64, redelivered bo
 	args := amqp.EncodeBasicDeliver(consumerTag, deliveryTag, redelivered, exchange, routingKey)
 	if err := c.w.WriteMethod(c.id, amqp.ClassBasic, amqp.MBasicDeliver, args); err != nil {
 		return err
+	}
+	if props == nil {
+		props = &amqp.MessageProperties{}
 	}
 	bodySize := uint64(len(body))
 	header := props.EncodeHeader(amqp.ClassBasic, bodySize)
@@ -109,92 +134,202 @@ func (c *Channel) Deliver(consumerTag string, deliveryTag uint64, redelivered bo
 	return nil
 }
 
-// TrackUnacked records an in-flight delivery so Ack/Nack can resolve it.
-func (c *Channel) TrackUnacked(deliveryTag uint64, queue string, seq, msgID uint64) {
+// CanAccept reports whether the channel has manual-ack delivery credit.
+func (c *Channel) CanAccept(consumerTag string) bool {
 	c.mu.Lock()
-	c.unacked[deliveryTag] = &unackedRecord{queue: queue, seq: seq, msgID: msgID}
+	defer c.mu.Unlock()
+	return c.hasCreditLocked(consumerTag)
+}
+
+// ReserveUnacked atomically allocates a delivery tag and consumes QoS credit.
+func (c *Channel) ReserveUnacked(consumerTag, queue string, seq, msgID uint64, deliveries uint8) (uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.hasCreditLocked(consumerTag) {
+		return 0, false
+	}
+	c.nextDelivery++
+	tag := c.nextDelivery
+	c.unacked[tag] = &unackedRecord{tag: tag, consumerTag: consumerTag, queue: queue, seq: seq, msgID: msgID, deliveries: deliveries}
+	return tag, true
+}
+
+// ReleaseUnacked rolls back a delivery reservation.
+func (c *Channel) ReleaseUnacked(deliveryTag uint64) {
+	c.mu.Lock()
+	delete(c.unacked, deliveryTag)
 	c.mu.Unlock()
 }
 
-// Ack handles a Basic.Ack from the consumer (confirming a delivery).
-func (c *Channel) Ack(deliveryTag uint64, multiple bool) {
+// SetQoS stores the channel-wide prefetch limit.
+func (c *Channel) SetQoS(prefetchCount uint16, global bool) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.prefetchCount = prefetchCount
+	c.prefetchGlobal = global
+	c.mu.Unlock()
+}
+
+func (c *Channel) hasCreditLocked(consumerTag string) bool {
+	if c.prefetchCount == 0 {
+		return true
+	}
+	if c.prefetchGlobal {
+		return len(c.unacked) < int(c.prefetchCount)
+	}
+	count := 0
+	for _, record := range c.unacked {
+		if record.consumerTag == consumerTag {
+			count++
+		}
+	}
+	return count < int(c.prefetchCount)
+}
+
+// Ack handles a Basic.Ack from the consumer (confirming a delivery).
+func (c *Channel) Ack(deliveryTag uint64, multiple bool) error {
+	c.mu.Lock()
+	var records []*unackedRecord
 	if multiple {
 		var keys []uint64
 		for k := range c.unacked {
-			if k <= deliveryTag {
+			if deliveryTag == 0 || k <= deliveryTag {
 				keys = append(keys, k)
 			}
 		}
 		for _, k := range keys {
 			r := c.unacked[k]
 			delete(c.unacked, k)
-			c.broker.Ack(r.queue, r.seq, r.msgID)
+			records = append(records, r)
 		}
-		return
+	} else if r, ok := c.unacked[deliveryTag]; ok {
+		delete(c.unacked, deliveryTag)
+		records = append(records, r)
 	}
-	r, ok := c.unacked[deliveryTag]
-	if !ok {
-		return
+	c.mu.Unlock()
+	if !multiple && len(records) == 0 {
+		return fmt.Errorf("unknown delivery tag %d", deliveryTag)
 	}
-	delete(c.unacked, deliveryTag)
-	c.broker.Ack(r.queue, r.seq, r.msgID)
+	for _, r := range records {
+		if err := c.broker.Ack(r.queue, r.seq, r.msgID); err != nil {
+			c.restoreUnacked(r)
+			return err
+		}
+	}
+	return nil
 }
 
 // Nack handles a Basic.Nack from the consumer.
-func (c *Channel) Nack(deliveryTag uint64, multiple, requeue bool) {
+func (c *Channel) Nack(deliveryTag uint64, multiple, requeue bool) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	var records []*unackedRecord
 	if multiple {
 		var keys []uint64
 		for k := range c.unacked {
-			if k <= deliveryTag {
+			if deliveryTag == 0 || k <= deliveryTag {
 				keys = append(keys, k)
 			}
 		}
 		for _, k := range keys {
 			r := c.unacked[k]
 			delete(c.unacked, k)
-			c.broker.Nack(r.queue, r.seq, r.msgID, requeue)
+			records = append(records, r)
 		}
-		return
+	} else if r, ok := c.unacked[deliveryTag]; ok {
+		delete(c.unacked, deliveryTag)
+		records = append(records, r)
 	}
-	r, ok := c.unacked[deliveryTag]
-	if !ok {
-		return
+	c.mu.Unlock()
+	if !multiple && len(records) == 0 {
+		return fmt.Errorf("unknown delivery tag %d", deliveryTag)
 	}
-	delete(c.unacked, deliveryTag)
-	c.broker.Nack(r.queue, r.seq, r.msgID, requeue)
+	for _, r := range records {
+		if err := c.broker.Nack(r.queue, r.seq, r.msgID, r.deliveries, requeue); err != nil {
+			c.restoreUnacked(r)
+			return err
+		}
+	}
+	return nil
 }
 
 // Reject handles a Basic.Reject (single delivery).
-func (c *Channel) Reject(deliveryTag uint64, requeue bool) {
+func (c *Channel) Reject(deliveryTag uint64, requeue bool) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	r, ok := c.unacked[deliveryTag]
 	if !ok {
-		return
+		c.mu.Unlock()
+		return fmt.Errorf("unknown delivery tag %d", deliveryTag)
 	}
 	delete(c.unacked, deliveryTag)
-	c.broker.Nack(r.queue, r.seq, r.msgID, requeue)
+	c.mu.Unlock()
+	if err := c.broker.Nack(r.queue, r.seq, r.msgID, r.deliveries, requeue); err != nil {
+		c.restoreUnacked(r)
+		return err
+	}
+	return nil
+}
+
+func (c *Channel) restoreUnacked(record *unackedRecord) {
+	c.mu.Lock()
+	c.unacked[record.tag] = record
+	c.mu.Unlock()
 }
 
 // Close cleans up consumers and unacked messages.
 func (c *Channel) Close() {
 	c.closed.Store(true)
 	c.mu.Lock()
-	for tag, con := range c.consumers {
+	var records []*unackedRecord
+	consumers := c.consumers
+	c.consumers = make(map[string]*broker.Consumer)
+	for _, r := range c.unacked {
+		records = append(records, r)
+	}
+	c.unacked = make(map[uint64]*unackedRecord)
+	c.mu.Unlock()
+	for tag, con := range consumers {
 		if con != nil {
 			c.broker.RemoveConsumer(con.Queue, tag)
 		}
 	}
-	for _, r := range c.unacked {
-		// requeue unacked messages on channel close
-		c.broker.Nack(r.queue, r.seq, r.msgID, true)
+	for _, r := range records {
+		if err := c.broker.Nack(r.queue, r.seq, r.msgID, r.deliveries, true); err != nil && c.log != nil {
+			c.log.Error("requeue on channel close failed", "queue", r.queue, "seq", r.seq, "err", err)
+		}
 	}
-	c.unacked = make(map[uint64]*unackedRecord)
+}
+
+// Recover requeues all outstanding deliveries on this channel.
+func (c *Channel) Recover(requeue bool) error {
+	c.mu.Lock()
+	records := make([]*unackedRecord, 0, len(c.unacked))
+	for _, record := range c.unacked {
+		records = append(records, record)
+	}
+	if requeue {
+		c.unacked = make(map[uint64]*unackedRecord)
+	}
 	c.mu.Unlock()
+	if !requeue {
+		for _, record := range records {
+			nextAttempt := record.deliveries + 1
+			if err := c.broker.Redeliver(record.queue, record.consumerTag, record.tag, record.seq, record.msgID, nextAttempt); err != nil {
+				return err
+			}
+			record.deliveries = nextAttempt
+		}
+		return nil
+	}
+	for i, record := range records {
+		if err := c.broker.Nack(record.queue, record.seq, record.msgID, record.deliveries, true); err != nil {
+			c.mu.Lock()
+			for _, pending := range records[i:] {
+				c.unacked[pending.tag] = pending
+			}
+			c.mu.Unlock()
+			return err
+		}
+	}
+	return nil
 }
 
 // CancelConsumer removes a consumer by tag.

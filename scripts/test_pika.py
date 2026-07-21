@@ -15,6 +15,9 @@ def main() -> int:
 
     ch.queue_declare(queue="tasks", durable=True)
     ch.queue_bind(queue="tasks", exchange="", routing_key="tasks")
+    ch.queue_purge(queue="tasks")
+
+    ch.confirm_delivery()
 
     # publish 5 persistent messages
     for i in range(5):

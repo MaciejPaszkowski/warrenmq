@@ -8,6 +8,7 @@ persistent, designed for asynchronous task queue workloads (e.g. Celery).
 - [Operations guide](docs/operations.md) — install, configure, run, monitor, back up, troubleshoot
 - [Client guide](docs/clients.md) — publish & consume from pika / aio-pika / Celery
 - [Load test](loadtest/README.md) — benchmark harness · [results](loadtest/RESULTS.md)
+- [Changelog](CHANGELOG.md) — release history and upgrade-relevant changes
 
 ## Features
 
@@ -16,8 +17,7 @@ persistent, designed for asynchronous task queue workloads (e.g. Celery).
 - Exchanges: `direct`, `fanout`, `topic`, `headers`
 - Queues: durable, exclusive, auto-delete; auto-bound to the default exchange
 - Persistent messages via BadgerDB (survive broker restart)
-- `Basic.Publish`, `Consume`, `Ack`, `Nack`, `Reject`, `Qos`, `Get`
-- TTL, dead-letter exchange, priority queues (queue arguments)
+- `Basic.Publish`, `Consume`, `Ack`, `Nack`, `Reject`, `Qos`, `Recover`
 - Publisher confirms (`Confirm.Select`)
 - JSON management API (port 15672) + Prometheus metrics (`/metrics`)
 - `mqcli` management CLI
@@ -27,7 +27,7 @@ persistent, designed for asynchronous task queue workloads (e.g. Celery).
 
 ### Build
 
-Requires Go 1.26+ (module declares `go 1.26`).
+Requires Go 1.25+ (module declares `go 1.25`).
 
 ```bash
 go build -o mqserver ./cmd/mqserver
@@ -50,7 +50,7 @@ docker compose -f docker/docker-compose.yml up --build
 
 ```python
 # Celery
-app = Celery("tasks", broker="amqp://guest:guest@localhost:5672//")
+app = Celery("tasks", broker="amqp://guest:guest@localhost:5672/%2F")
 
 @app.task
 def add(x, y):
@@ -100,25 +100,33 @@ See `configs/mqserver.yaml`. Key fields:
 
 ```yaml
 server:
-  amqp_addr: 0.0.0.0:5672
+  amqp_addr: 127.0.0.1:5672
   heartbeat: 60s
   max_frame_size: 131072
 storage:
   path: /var/lib/warrenmq/data
+  sync_writes: true
 logging:
   level: info
   format: json
 management:
-  addr: 0.0.0.0:15672
+  addr: 127.0.0.1:15672
+  username: guest
+  password: guest
 ```
 
 ## Performance
 
-On a development machine (M-series macOS), single connection, durable
-messages with acknowledgements:
+Version 0.2.0 with strict synchronous durability, one producer, one consumer,
+10,000 durable 64-byte messages:
 
-- publish: ~32k msg/s
-- consume: ~25k msg/s
+- publish: ~4.4k msg/s
+- consume: ~2.9k msg/s
+- end-to-end latency: 88 ms average, 144 ms p99
+
+See the [load-test results](loadtest/RESULTS.md) for historical and current
+measurement context. Results with `sync_writes: false` are not directly
+comparable with the strict-durability defaults in 0.2.0.
 
 ## Project layout
 
@@ -141,8 +149,8 @@ docker/              Dockerfile, compose, systemd
 ## Status
 
 This is a Celery-compatible broker, **not** a 100% RabbitMQ clone.
-Single node only (no clustering/HA). TLS and authentication beyond PLAIN
-are not yet implemented.
+Single node only (no clustering/HA). PLAIN authentication is enforced, but TLS
+is not yet implemented.
 
 ## License
 

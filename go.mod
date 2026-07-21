@@ -1,6 +1,6 @@
 module github.com/maciej/warrenmq
 
-go 1.26.3
+go 1.25.0
 
 require (
 	github.com/dgraph-io/badger/v4 v4.9.4

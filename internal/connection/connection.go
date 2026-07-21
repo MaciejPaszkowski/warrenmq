@@ -4,6 +4,7 @@ package connection
 
 import (
 	"bufio"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
@@ -32,8 +33,8 @@ type BrokerAccess interface {
 	AddConsumer(c *broker.Consumer) error
 	RemoveConsumer(queue, tag string)
 	Publish(exchange, routingKey string, props *amqp.MessageProperties, body []byte) error
-	Ack(queue string, seq, msgID uint64)
-	Nack(queue string, seq, msgID uint64, requeue bool)
+	Ack(queue string, seq, msgID uint64) error
+	Nack(queue string, seq, msgID uint64, deliveries uint8, requeue bool) error
 	Notify() <-chan struct{}
 	Dispatch()
 }
@@ -49,16 +50,24 @@ type Conn struct {
 	channelMu sync.Mutex
 	nextChan  uint16
 
-	maxFrame uint32
+	maxFrame  uint32
 	heartbeat time.Duration
+	auth      AuthConfig
 
 	closed bool
 	mu     sync.Mutex
 }
 
+// AuthConfig contains the credentials and virtual host accepted by the server.
+type AuthConfig struct {
+	Username string
+	Password string
+	Vhost    string
+}
+
 type writer struct {
-	conn net.Conn
-	mu   sync.Mutex
+	conn     net.Conn
+	mu       sync.Mutex
 	maxFrame uint32
 }
 
@@ -86,9 +95,9 @@ func buildMethodPayload(classID, methodID uint16, args []byte) []byte {
 
 // Handle starts serving a single connection. It blocks until the client
 // disconnects or an error occurs.
-func Handle(c net.Conn, b BrokerAccess, maxFrame uint32, heartbeat time.Duration, log *slog.Logger) error {
+func Handle(c net.Conn, b BrokerAccess, maxFrame uint32, heartbeat time.Duration, auth AuthConfig, log *slog.Logger) error {
 	conn := &Conn{
-		conn: c, b: b, log: log, maxFrame: maxFrame, heartbeat: heartbeat,
+		conn: c, b: b, log: log, maxFrame: maxFrame, heartbeat: heartbeat, auth: auth,
 	}
 	conn.w = &writer{conn: c, maxFrame: maxFrame}
 	conn.r = bufio.NewReaderSize(c, 1<<16)
@@ -121,10 +130,15 @@ func Handle(c net.Conn, b BrokerAccess, maxFrame uint32, heartbeat time.Duration
 
 func (c *Conn) sendStart() error {
 	props := amqp.Table{
-		"product":     "warrenmq",
-		"version":     "0.1.0",
-		"platform":    "go",
-		"capabilities": amqp.Table{"authentication_failure_close": true, "consumer_cancel_notify": true},
+		"product":  "warrenmq",
+		"version":  "0.2.0",
+		"platform": "go",
+		"capabilities": amqp.Table{
+			"authentication_failure_close": true,
+			"basic.nack":                   true,
+			"consumer_cancel_notify":       true,
+			"publisher_confirms":           true,
+		},
 	}
 	args := amqp.EncodeConnectionStart(0, 9, props, "PLAIN", "en_US")
 	return c.w.WriteMethod(0, amqp.ClassConnection, amqp.MConnectionStart, args)
@@ -139,14 +153,18 @@ func (c *Conn) handshake() error {
 		if f.Type != amqp.FrameMethod {
 			return fmt.Errorf("expected method frame, got %d", f.Type)
 		}
-		c.log.Debug("handshake frame", "channel", f.Channel, "payload_hex", fmt.Sprintf("%x", f.Payload))
+		c.log.Debug("handshake frame", "channel", f.Channel, "payload_size", len(f.Payload))
 		m, err := amqp.DecodeMethod(f.Payload)
 		if err != nil {
-			c.log.Error("decode method failed", "err", err, "payload_hex", fmt.Sprintf("%x", f.Payload))
+			c.log.Error("decode handshake method failed", "err", err, "payload_size", len(f.Payload))
 			return err
 		}
 		switch t := m.(type) {
 		case *amqp.ConnectionStartOk:
+			if !c.authenticate(t) {
+				_ = c.sendConnectionClose(403, "access refused", amqp.ClassConnection, amqp.MConnectionStartOk)
+				return errors.New("access refused")
+			}
 			// send Tune
 			args := amqp.EncodeConnectionTune(2047, c.maxFrame, uint16(c.heartbeat/time.Second))
 			if err := c.w.WriteMethod(0, amqp.ClassConnection, amqp.MConnectionTune, args); err != nil {
@@ -158,7 +176,10 @@ func (c *Conn) handshake() error {
 				c.heartbeat = time.Duration(t.Heartbeat) * time.Second
 			}
 		case *amqp.ConnectionOpen:
-			// accept any vhost
+			if t.VirtualHost != c.auth.Vhost {
+				_ = c.sendConnectionClose(403, "virtual host access refused", amqp.ClassConnection, amqp.MConnectionOpen)
+				return errors.New("virtual host access refused")
+			}
 			args := amqp.EncodeConnectionOpenOk([]byte(""))
 			if err := c.w.WriteMethod(0, amqp.ClassConnection, amqp.MConnectionOpenOk, args); err != nil {
 				return err
@@ -171,6 +192,33 @@ func (c *Conn) handshake() error {
 			return fmt.Errorf("unexpected method during handshake: %T", m)
 		}
 	}
+}
+
+func (c *Conn) authenticate(start *amqp.ConnectionStartOk) bool {
+	if start.Mechanism != "PLAIN" {
+		return false
+	}
+	response := start.Response
+	first := -1
+	second := -1
+	for i, value := range response {
+		if value != 0 {
+			continue
+		}
+		if first == -1 {
+			first = i
+		} else {
+			second = i
+			break
+		}
+	}
+	if first < 0 || second < 0 || second == len(response)-1 && c.auth.Password != "" {
+		return false
+	}
+	username := response[first+1 : second]
+	password := response[second+1:]
+	return subtle.ConstantTimeCompare(username, []byte(c.auth.Username)) == 1 &&
+		subtle.ConstantTimeCompare(password, []byte(c.auth.Password)) == 1
 }
 
 func (c *Conn) serve() error {
@@ -329,6 +377,10 @@ func (c *Conn) dispatchMethod(ch *channel.Channel, m amqp.Method, channelID uint
 		return nil
 
 	case *amqp.BasicQos:
+		if t.PrefetchSize != 0 {
+			return c.sendChannelClose(channelID, 540, "prefetch-size is not supported", t.ClassID(), t.MethodID())
+		}
+		ch.SetQoS(t.PrefetchCount, t.Global)
 		return c.w.WriteMethod(channelID, amqp.ClassBasic, amqp.MBasicQosOk, amqp.EncodeBasicQosOk())
 	case *amqp.BasicConsume:
 		c.log.Debug("BasicConsume", "queue", t.Queue, "tag", t.ConsumerTag, "no_ack", t.NoAck, "channel", channelID)
@@ -362,20 +414,31 @@ func (c *Conn) dispatchMethod(ch *channel.Channel, m amqp.Method, channelID uint
 		// read content header + body frames
 		return c.readPublishBody(ch, t, channelID)
 	case *amqp.BasicAck:
-		ch.Ack(t.DeliveryTag, t.Multiple)
+		if err := ch.Ack(t.DeliveryTag, t.Multiple); err != nil {
+			return c.sendChannelClose(channelID, 406, err.Error(), t.ClassID(), t.MethodID())
+		}
 		return nil
 	case *amqp.BasicNack:
-		ch.Nack(t.DeliveryTag, t.Multiple, t.Requeue)
+		if err := ch.Nack(t.DeliveryTag, t.Multiple, t.Requeue); err != nil {
+			return c.sendChannelClose(channelID, 406, err.Error(), t.ClassID(), t.MethodID())
+		}
 		return nil
 	case *amqp.BasicReject:
 		c.log.Debug("BasicReject", "delivery_tag", t.DeliveryTag, "requeue", t.Requeue, "channel", channelID)
-		ch.Reject(t.DeliveryTag, t.Requeue)
+		if err := ch.Reject(t.DeliveryTag, t.Requeue); err != nil {
+			return c.sendChannelClose(channelID, 406, err.Error(), t.ClassID(), t.MethodID())
+		}
 		return nil
 	case *amqp.BasicRecover:
-		// requeue all unacked on this channel
-		// (simplified: no-op since we auto-requeue on channel close)
-		return nil
+		if err := ch.Recover(t.Requeue); err != nil {
+			return c.sendChannelClose(channelID, 540, err.Error(), t.ClassID(), t.MethodID())
+		}
+		return c.w.WriteMethod(channelID, amqp.ClassBasic, amqp.MBasicRecoverOk, amqp.EncodeBasicRecoverOk())
 	case *amqp.ConfirmSelect:
+		ch.EnableConfirm()
+		if t.NoWait {
+			return nil
+		}
 		return c.w.WriteMethod(channelID, amqp.ClassConfirm, amqp.MConfirmSelectOk, amqp.EncodeConfirmSelectOk())
 	}
 	return fmt.Errorf("unhandled method %T", m)
@@ -384,6 +447,7 @@ func (c *Conn) dispatchMethod(ch *channel.Channel, m amqp.Method, channelID uint
 // readPublishBody reads the content header and body frames that follow a
 // Basic.Publish, then publishes the message.
 func (c *Conn) readPublishBody(ch *channel.Channel, p *amqp.BasicPublish, channelID uint16) error {
+	publishSeq, confirms := ch.BeginPublish()
 	f, err := amqp.ReadFrame(c.r)
 	if err != nil {
 		return err
@@ -408,7 +472,14 @@ func (c *Conn) readPublishBody(ch *channel.Channel, p *amqp.BasicPublish, channe
 		body = append(body, bf.Payload...)
 	}
 	if err := c.b.Publish(p.Exchange, p.RoutingKey, props, body); err != nil {
+		if confirms {
+			ch.NackConfirm(publishSeq)
+			return nil
+		}
 		return c.sendChannelClose(channelID, 404, err.Error(), p.ClassID(), p.MethodID())
+	}
+	if confirms {
+		ch.AckConfirm(publishSeq)
 	}
 	return nil
 }
@@ -420,6 +491,11 @@ func (c *Conn) sendChannelClose(ch uint16, code uint16, text string, classID, me
 
 func (c *Conn) sendCloseOk() error {
 	return c.w.WriteMethod(0, amqp.ClassConnection, amqp.MConnectionCloseOk, nil)
+}
+
+func (c *Conn) sendConnectionClose(code uint16, text string, classID, methodID uint16) error {
+	args := amqp.EncodeConnectionClose(code, text, classID, methodID)
+	return c.w.WriteMethod(0, amqp.ClassConnection, amqp.MConnectionClose, args)
 }
 
 func (c *Conn) heartbeatLoop() {

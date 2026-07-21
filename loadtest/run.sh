@@ -5,7 +5,7 @@
 # Usage:
 #   ./loadtest/run.sh                       # default test (10k messages)
 #   ./loadtest/run.sh --count 50000 --producers 4 --consumers 4
-#   BROKER_URL=amqp://host:5672// ./loadtest/run.sh --external   # do not start a server
+#   BROKER_URL=amqp://host:5672/%2F ./loadtest/run.sh --external   # do not start a server
 
 set -euo pipefail
 
@@ -55,6 +55,9 @@ server:
   amqp_addr: 0.0.0.0:${PORT}
   heartbeat: 60s
   max_frame_size: 131072
+  username: guest
+  password: guest
+  vhost: /
 storage:
   path: ${DATA_DIR}
 logging:
@@ -81,9 +84,9 @@ EOF
     tail -20 /tmp/warrenmq-loadtest.log >&2 || true
     exit 1
   fi
-  BROKER_URL="amqp://guest:guest@localhost:${PORT}//"
+  BROKER_URL="amqp://guest:guest@localhost:${PORT}/%2F"
 else
-  BROKER_URL="${BROKER_URL:-amqp://guest:guest@localhost:${PORT}//}"
+  BROKER_URL="${BROKER_URL:-amqp://guest:guest@localhost:${PORT}/%2F}"
 fi
 
 echo "[run] running load test: ${BENCH_ARGS[*]:-(defaults)}" >&2

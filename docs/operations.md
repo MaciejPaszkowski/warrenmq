@@ -56,7 +56,7 @@ go build -o warrenmq-cli ./cmd/mqcli
 sudo install warrenmq warrenmq-cli /usr/local/bin/
 ```
 
-Requires Go 1.26+.
+Requires Go 1.25+.
 
 ### Option B — Docker
 
@@ -83,7 +83,7 @@ Every field has a sensible default, so the file can be partial.
 
 ```yaml
 server:
-  amqp_addr: 0.0.0.0:5672
+  amqp_addr: 127.0.0.1:5672
   heartbeat: 60s
   max_frame_size: 131072
   vhost: /
@@ -92,30 +92,33 @@ server:
 
 storage:
   path: /var/lib/warrenmq/data
-  sync_interval: 10ms
+  sync_writes: true
 
 logging:
   level: info            # debug | info | warn | error
   format: json           # json | text
 
 management:
-  addr: 0.0.0.0:15672
+  addr: 127.0.0.1:15672
+  username: guest
+  password: guest
 ```
 
 ### Field reference
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `server.amqp_addr` | `0.0.0.0:5672` | TCP address the AMQP listener binds to |
+| `server.amqp_addr` | `127.0.0.1:5672` | TCP address the AMQP listener binds to |
 | `server.heartbeat` | `60s` | AMQP heartbeat interval negotiated with clients |
 | `server.max_frame_size` | `131072` | Maximum AMQP frame size advertised in `Connection.Tune` |
-| `server.vhost` | `/` | Virtual host accepted by the broker (any vhost is currently accepted) |
+| `server.vhost` | `/` | The only virtual host accepted by the broker |
 | `server.username` / `server.password` | `guest` / `guest` | PLAIN credentials (see Security) |
 | `storage.path` | `/var/lib/warrenmq/data` | BadgerDB data directory |
-| `storage.sync_interval` | `10ms` | Hint for BadgerDB write coalescing |
+| `storage.sync_writes` | `true` | Synchronize BadgerDB commits for strict durability |
 | `logging.level` | `info` | Log verbosity |
 | `logging.format` | `json` | Log output format |
-| `management.addr` | `0.0.0.0:15672` | Management HTTP API address |
+| `management.addr` | `127.0.0.1:15672` | Management HTTP API address |
+| `management.username` / `management.password` | `guest` / `guest` | HTTP Basic credentials |
 
 ### Environment variables
 
@@ -158,7 +161,7 @@ Settable fields:
 | `--mgmt-addr <host:port>` | `management.addr` |
 | `--mgmt-port <port>` | port part of `management.addr` |
 | `--storage-path <path>` | `storage.path` |
-| `--sync-interval <dur>` | `storage.sync_interval` |
+| `--sync-writes <bool>` | `storage.sync_writes` |
 | `--heartbeat <dur>` | `server.heartbeat` |
 | `--max-frame-size <n>` | `server.max_frame_size` |
 | `--vhost <path>` | `server.vhost` |
@@ -228,12 +231,10 @@ if it exits non-zero.
 
 ## Authentication & security
 
-> ⚠ **warrenmq currently accepts any PLAIN credentials.** The `username` /
-> `password` fields in the config are reserved for a future auth backend but
-> are **not enforced** today. Do not expose the broker to untrusted networks
-> without a reverse proxy or network-level isolation.
+The broker validates the configured PLAIN username, password, and virtual host.
+The management API separately requires HTTP Basic authentication.
 
-Recommendations until TLS/auth land:
+Recommendations until native TLS lands:
 
 - Run the broker on a private network or behind a firewall.
 - Bind `amqp_addr` and `management.addr` to `127.0.0.1` if only local clients
@@ -287,10 +288,10 @@ JSON over HTTP on `management.addr` (default `:15672`).
 
 ```bash
 curl http://localhost:15672/healthz
-curl http://localhost:15672/api/overview | jq
-curl http://localhost:15672/api/queues | jq
-curl -X POST  http://localhost:15672/api/queues/celery/purge
-curl -X DELETE http://localhost:15672/api/queues/stale-queue
+curl -u guest:guest http://localhost:15672/api/overview | jq
+curl -u guest:guest http://localhost:15672/api/queues | jq
+curl -u guest:guest -X POST  http://localhost:15672/api/queues/celery/purge
+curl -u guest:guest -X DELETE http://localhost:15672/api/queues/stale-queue
 ```
 
 ---
@@ -411,7 +412,7 @@ sudo install warrenmq-cli /usr/local/bin/warrenmq-cli
 
 # 3. start; check the version in the overview
 systemctl start warrenmq
-curl -s localhost:15672/api/overview | jq .version
+curl -su guest:guest localhost:15672/api/overview | jq .version
 ```
 
 If the new version requires a storage migration it will log a clear message
@@ -425,9 +426,9 @@ and refuse to start. Roll back the binary and restore the backup.
 
 - Increase `server.max_frame_size` for large payloads (reduces frame
   fragmentation). Typical values: `131072` (128 KiB) to `1048576` (1 MiB).
-- Keep `storage.sync_interval` at `10ms` for a good throughput/durability
-  balance. Set to `0` for maximum durability (slower), or higher for raw
-  speed.
+- Keep `storage.sync_writes: true` for strict durability. Setting it to `false`
+  improves throughput but permits loss of recently accepted writes after host
+  power loss.
 - Client-side: use `basic_qos(prefetch_count=256+)` for consumers and
   reuse a single AMQP connection across channels.
 
@@ -520,8 +521,8 @@ All durable exchanges, queues, bindings and messages are lost.
 - **Single node only** — no clustering, replication or HA.
 - **TLS not implemented** — AMQP listener is plaintext. Use a reverse proxy
   or a VPN until TLS lands.
-- **PLAIN auth only, any credentials accepted** — see
-  [Authentication & security](#authentication--security).
+- **PLAIN auth only** — credentials are validated, but sent over plaintext
+  unless the connection is protected by a trusted tunnel or proxy.
 - **`x-message-ttl` / `x-expires`** queue arguments are parsed but a
   background reaper is not yet implemented; messages are not actively
   expired by the broker.

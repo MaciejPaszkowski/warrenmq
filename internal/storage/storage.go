@@ -16,13 +16,14 @@ import (
 
 // Prefixes for keys stored in BadgerDB.
 const (
-	prefixExchange = "x:"
-	prefixQueue    = "q:"
-	prefixBinding  = "b:"
-	prefixMessage  = "m:"
-	prefixIndex    = "i:"
-	prefixSeq      = "s:"
-	prefixVersion  = "v:version"
+	prefixExchange   = "x:"
+	prefixQueue      = "q:"
+	prefixBinding    = "b:"
+	prefixMessage    = "m:"
+	prefixIndex      = "i:"
+	prefixSeq        = "s:"
+	prefixMessageSeq = "s:message"
+	prefixVersion    = "v:version"
 )
 
 // ExchangeRecord stores durable exchange metadata.
@@ -46,32 +47,33 @@ type QueueRecord struct {
 
 // BindingRecord stores a binding between exchange and queue.
 type BindingRecord struct {
-	Exchange  string `json:"exchange"`
-	Queue     string `json:"queue"`
+	Exchange   string `json:"exchange"`
+	Queue      string `json:"queue"`
 	RoutingKey string `json:"routing_key"`
-	Arguments Table  `json:"arguments"`
+	Arguments  Table  `json:"arguments"`
 }
 
 // MessageRecord stores a persistent message body + properties.
 type MessageRecord struct {
-	ID            uint64 `json:"id"`
-	Body          []byte `json:"body"`
-	ContentType   string `json:"content_type"`
+	ID              uint64 `json:"id"`
+	Body            []byte `json:"body"`
+	ContentType     string `json:"content_type"`
 	ContentEncoding string `json:"content_encoding"`
-	Headers       Table  `json:"headers"`
-	DeliveryMode  uint8  `json:"delivery_mode"`
-	Priority      uint8  `json:"priority"`
-	CorrelationID string `json:"correlation_id"`
-	ReplyTo       string `json:"reply_to"`
-	Expiration    string `json:"expiration"`
-	MessageID     string `json:"message_id"`
-	Timestamp     int64  `json:"timestamp"`
-	Type          string `json:"type"`
-	UserID        string `json:"user_id"`
-	AppID         string `json:"app_id"`
-	Exchange      string `json:"exchange"`
-	RoutingKey    string `json:"routing_key"`
-	CreatedAt     int64  `json:"created_at"`
+	Headers         Table  `json:"headers"`
+	DeliveryMode    uint8  `json:"delivery_mode"`
+	Priority        uint8  `json:"priority"`
+	CorrelationID   string `json:"correlation_id"`
+	ReplyTo         string `json:"reply_to"`
+	Expiration      string `json:"expiration"`
+	MessageID       string `json:"message_id"`
+	Timestamp       int64  `json:"timestamp"`
+	Type            string `json:"type"`
+	UserID          string `json:"user_id"`
+	AppID           string `json:"app_id"`
+	Exchange        string `json:"exchange"`
+	RoutingKey      string `json:"routing_key"`
+	CreatedAt       int64  `json:"created_at"`
+	RefCount        uint32 `json:"ref_count"`
 }
 
 // Table is a JSON-friendly alias for an AMQP field table.
@@ -104,6 +106,12 @@ type QueueStats struct {
 	TotalEnqueued uint64
 }
 
+// QueueEntry identifies one queue-owned reference to a persistent message.
+type QueueEntry struct {
+	Queue string
+	Index *IndexRecord
+}
+
 // ErrNotFound is returned when a key does not exist.
 var ErrNotFound = errors.New("storage: not found")
 
@@ -115,11 +123,15 @@ type Store struct {
 }
 
 // Open creates or opens a BadgerDB store at path.
-func Open(path string) (*Store, error) {
+func Open(path string, syncWrites ...bool) (*Store, error) {
+	sync := true
+	if len(syncWrites) > 0 {
+		sync = syncWrites[0]
+	}
 	opts := badger.DefaultOptions(path).
 		WithLogger(nil).
 		WithCompression(options.None).
-		WithSyncWrites(false).
+		WithSyncWrites(sync).
 		WithValueLogFileSize(64 << 20)
 	db, err := badger.Open(opts)
 	if err != nil {
@@ -128,6 +140,92 @@ func Open(path string) (*Store, error) {
 	s := &Store{db: db, stopc: make(chan struct{})}
 	go s.gcLoop()
 	return s, nil
+}
+
+// EnsureSchema initializes or migrates the on-disk schema.
+func (s *Store) EnsureSchema() error {
+	version, err := s.Version()
+	if err != nil {
+		return err
+	}
+	switch version {
+	case "":
+		return s.SetVersion("0.2.0")
+	case "0.2.0":
+		return nil
+	case "0.1.0":
+		return s.migrateV1ToV2()
+	default:
+		return fmt.Errorf("unsupported storage schema %q", version)
+	}
+}
+
+func (s *Store) migrateV1ToV2() error {
+	refs := make(map[uint64]uint32)
+	var maxID uint64
+	err := s.db.View(func(txn *badger.Txn) error {
+		it := txn.NewIterator(badger.DefaultIteratorOptions)
+		defer it.Close()
+		prefix := []byte(prefixIndex)
+		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+			var rec *IndexRecord
+			if err := it.Item().Value(func(value []byte) error {
+				rec = decodeIndex(value)
+				return nil
+			}); err != nil {
+				return err
+			}
+			if _, err := txn.Get(messageKey(rec.MsgID)); err != nil {
+				return fmt.Errorf("index references missing message %d: %w", rec.MsgID, err)
+			}
+			refs[rec.MsgID]++
+			if rec.MsgID > maxID {
+				maxID = rec.MsgID
+			}
+		}
+		messageIterator := txn.NewIterator(badger.DefaultIteratorOptions)
+		defer messageIterator.Close()
+		prefix = []byte(prefixMessage)
+		for messageIterator.Seek(prefix); messageIterator.ValidForPrefix(prefix); messageIterator.Next() {
+			var message MessageRecord
+			if err := messageIterator.Item().Value(func(value []byte) error { return json.Unmarshal(value, &message) }); err != nil {
+				return err
+			}
+			if message.ID > maxID {
+				maxID = message.ID
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.db.Update(func(txn *badger.Txn) error {
+		for id, refCount := range refs {
+			item, err := txn.Get(messageKey(id))
+			if err != nil {
+				return err
+			}
+			var message MessageRecord
+			if err := item.Value(func(value []byte) error { return json.Unmarshal(value, &message) }); err != nil {
+				return err
+			}
+			message.RefCount = refCount
+			encoded, err := json.Marshal(&message)
+			if err != nil {
+				return err
+			}
+			if err := txn.Set(messageKey(id), encoded); err != nil {
+				return err
+			}
+		}
+		if err := setUint64(txn, []byte(prefixMessageSeq), maxID); err != nil {
+			return err
+		}
+		return txn.Set([]byte(prefixVersion), []byte("0.2.0"))
+	})
 }
 
 // Close flushes pending writes and closes the database.
@@ -253,7 +351,17 @@ func (s *Store) DeleteQueue(name string) error {
 		it := txn.NewIterator(badger.DefaultIteratorOptions)
 		defer it.Close()
 		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
-			txn.Delete(it.Item().KeyCopy(nil))
+			item := it.Item()
+			var rec *IndexRecord
+			if err := item.Value(func(value []byte) error { rec = decodeIndex(value); return nil }); err != nil {
+				return err
+			}
+			if err := txn.Delete(item.KeyCopy(nil)); err != nil {
+				return err
+			}
+			if err := releaseMessageRef(txn, rec.MsgID); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -361,6 +469,48 @@ func (s *Store) NextSeq(queue string) (uint64, error) {
 	return seq, err
 }
 
+// PublishPersistent atomically stores a payload and all of its queue indexes.
+func (s *Store) PublishPersistent(m *MessageRecord, queues []string) ([]QueueEntry, error) {
+	if len(queues) == 0 {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entries := make([]QueueEntry, 0, len(queues))
+	err := s.db.Update(func(txn *badger.Txn) error {
+		messageID, err := incrementUint64(txn, []byte(prefixMessageSeq))
+		if err != nil {
+			return err
+		}
+		m.ID = messageID
+		m.RefCount = uint32(len(queues))
+		encodedMessage, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		if err := txn.Set(messageKey(messageID), encodedMessage); err != nil {
+			return err
+		}
+		now := time.Now().UnixMilli()
+		for _, queue := range queues {
+			seq, err := incrementUint64(txn, seqKey(queue))
+			if err != nil {
+				return err
+			}
+			index := &IndexRecord{MsgID: messageID, State: IndexReady, Seq: seq, EnqueuedAt: now}
+			if err := txn.Set(indexKey(queue, seq), encodeIndex(index)); err != nil {
+				return err
+			}
+			entries = append(entries, QueueEntry{Queue: queue, Index: index})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
 // SaveMessage persists a message and its index entry in a single transaction.
 func (s *Store) SaveMessage(m *MessageRecord, queue string, seq uint64) error {
 	b, err := json.Marshal(m)
@@ -405,10 +555,28 @@ func (s *Store) SetIndexState(queue string, seq uint64, state IndexState, delive
 
 // DeleteMessage removes a message and its index entry.
 func (s *Store) DeleteMessage(queue string, seq, msgID uint64) error {
+	return s.Settle(queue, seq, msgID)
+}
+
+// Settle removes one queue index and releases its payload reference.
+func (s *Store) Settle(queue string, seq, msgID uint64) error {
 	return s.db.Update(func(txn *badger.Txn) error {
-		txn.Delete(messageKey(msgID))
-		txn.Delete(indexKey(queue, seq))
-		return nil
+		key := indexKey(queue, seq)
+		item, err := txn.Get(key)
+		if err != nil {
+			return err
+		}
+		var rec *IndexRecord
+		if err := item.Value(func(value []byte) error { rec = decodeIndex(value); return nil }); err != nil {
+			return err
+		}
+		if rec.MsgID != msgID {
+			return fmt.Errorf("message mismatch for %s/%d", queue, seq)
+		}
+		if err := txn.Delete(key); err != nil {
+			return err
+		}
+		return releaseMessageRef(txn, msgID)
 	})
 }
 
@@ -501,31 +669,85 @@ func (s *Store) PurgeQueue(queue string) (uint32, error) {
 		it := txn.NewIterator(badger.DefaultIteratorOptions)
 		defer it.Close()
 		var toDelete [][]byte
-		var msgsToDelete [][]byte
+		var msgIDs []uint64
 		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
 			item := it.Item()
 			key := item.KeyCopy(nil)
+			ready := false
 			if err := item.Value(func(b []byte) error {
 				rec := decodeIndex(b)
-				msgsToDelete = append(msgsToDelete, messageKey(rec.MsgID))
+				if rec.State == IndexReady {
+					msgIDs = append(msgIDs, rec.MsgID)
+					ready = true
+				}
 				return nil
 			}); err != nil {
 				return err
 			}
-			toDelete = append(toDelete, key)
-			count++
+			if ready {
+				toDelete = append(toDelete, key)
+				count++
+			}
 		}
 		for _, k := range toDelete {
 			txn.Delete(k)
 		}
-		for _, k := range msgsToDelete {
-			txn.Delete(k)
+		for _, id := range msgIDs {
+			if err := releaseMessageRef(txn, id); err != nil {
+				return err
+			}
 		}
-		// reset sequence
-		txn.Delete(seqKey(queue))
 		return nil
 	})
 	return count, err
+}
+
+func incrementUint64(txn *badger.Txn, key []byte) (uint64, error) {
+	var value uint64
+	item, err := txn.Get(key)
+	if err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
+		return 0, err
+	}
+	if err == nil {
+		if err := item.Value(func(raw []byte) error {
+			if len(raw) != 8 {
+				return fmt.Errorf("invalid counter %q", key)
+			}
+			value = binary.BigEndian.Uint64(raw)
+			return nil
+		}); err != nil {
+			return 0, err
+		}
+	}
+	value++
+	return value, setUint64(txn, key, value)
+}
+
+func setUint64(txn *badger.Txn, key []byte, value uint64) error {
+	var raw [8]byte
+	binary.BigEndian.PutUint64(raw[:], value)
+	return txn.Set(key, raw[:])
+}
+
+func releaseMessageRef(txn *badger.Txn, msgID uint64) error {
+	key := messageKey(msgID)
+	item, err := txn.Get(key)
+	if err != nil {
+		return err
+	}
+	var message MessageRecord
+	if err := item.Value(func(value []byte) error { return json.Unmarshal(value, &message) }); err != nil {
+		return err
+	}
+	if message.RefCount <= 1 {
+		return txn.Delete(key)
+	}
+	message.RefCount--
+	encoded, err := json.Marshal(&message)
+	if err != nil {
+		return err
+	}
+	return txn.Set(key, encoded)
 }
 
 // AllExchanges is a convenience wrapper used by management.
@@ -539,9 +761,9 @@ func (s *Store) AllBindings() ([]*BindingRecord, error) { return s.LoadBindings(
 
 // ---- key helpers ----
 
-func exchangeKey(name string) []byte { return []byte(prefixExchange + name) }
-func queueKey(name string) []byte    { return []byte(prefixQueue + name) }
-func seqKey(name string) []byte      { return []byte(prefixSeq + name) }
+func exchangeKey(name string) []byte  { return []byte(prefixExchange + name) }
+func queueKey(name string) []byte     { return []byte(prefixQueue + name) }
+func seqKey(name string) []byte       { return []byte(prefixSeq + name) }
 func messageKey(id uint64) []byte     { return []byte(prefixMessage + uintToString(id)) }
 func indexPrefix(queue string) []byte { return []byte(prefixIndex + queue + ":") }
 func indexKey(queue string, seq uint64) []byte {

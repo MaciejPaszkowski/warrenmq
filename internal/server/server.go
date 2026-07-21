@@ -16,11 +16,12 @@ import (
 
 // Server is the AMQP TCP server.
 type Server struct {
-	addr     string
-	maxFrame uint32
+	addr      string
+	maxFrame  uint32
 	heartbeat time.Duration
-	broker   *broker.Broker
-	log      *slog.Logger
+	auth      connection.AuthConfig
+	broker    *broker.Broker
+	log       *slog.Logger
 
 	ln     net.Listener
 	closed bool
@@ -29,9 +30,9 @@ type Server struct {
 }
 
 // New creates a server bound to addr.
-func New(addr string, b *broker.Broker, maxFrame uint32, heartbeat time.Duration, log *slog.Logger) *Server {
+func New(addr string, b *broker.Broker, maxFrame uint32, heartbeat time.Duration, auth connection.AuthConfig, log *slog.Logger) *Server {
 	return &Server{
-		addr: addr, broker: b, maxFrame: maxFrame, heartbeat: heartbeat, log: log,
+		addr: addr, broker: b, maxFrame: maxFrame, heartbeat: heartbeat, auth: auth, log: log,
 	}
 }
 
@@ -76,7 +77,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 			}()
 			remote := conn.RemoteAddr().String()
 			s.log.Info("connection accepted", "remote", remote)
-			err := connection.Handle(conn, s.broker, s.maxFrame, s.heartbeat, s.log)
+			err := connection.Handle(conn, s.broker, s.maxFrame, s.heartbeat, s.auth, s.log)
 			if err != nil {
 				s.log.Debug("connection ended", "remote", remote, "err", err)
 			}

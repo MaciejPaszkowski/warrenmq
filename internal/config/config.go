@@ -9,24 +9,24 @@ import (
 
 // Config is the root configuration for the broker.
 type Config struct {
-	Server    ServerConfig    `yaml:"server"`
-	Storage   StorageConfig   `yaml:"storage"`
-	Logging   LoggingConfig   `yaml:"logging"`
+	Server     ServerConfig     `yaml:"server"`
+	Storage    StorageConfig    `yaml:"storage"`
+	Logging    LoggingConfig    `yaml:"logging"`
 	Management ManagementConfig `yaml:"management"`
 }
 
 type ServerConfig struct {
-	AMQPAddr      string        `yaml:"amqp_addr"`
-	Heartbeat     time.Duration `yaml:"heartbeat"`
-	MaxFrameSize  uint32        `yaml:"max_frame_size"`
-	Vhost         string        `yaml:"vhost"`
-	Username      string        `yaml:"username"`
-	Password      string        `yaml:"password"`
+	AMQPAddr     string        `yaml:"amqp_addr"`
+	Heartbeat    time.Duration `yaml:"heartbeat"`
+	MaxFrameSize uint32        `yaml:"max_frame_size"`
+	Vhost        string        `yaml:"vhost"`
+	Username     string        `yaml:"username"`
+	Password     string        `yaml:"password"`
 }
 
 type StorageConfig struct {
-	Path         string        `yaml:"path"`
-	SyncInterval time.Duration `yaml:"sync_interval"`
+	Path       string `yaml:"path"`
+	SyncWrites bool   `yaml:"sync_writes"`
 }
 
 type LoggingConfig struct {
@@ -35,14 +35,16 @@ type LoggingConfig struct {
 }
 
 type ManagementConfig struct {
-	Addr string `yaml:"addr"`
+	Addr     string `yaml:"addr"`
+	Username string `yaml:"username"`
+	Password string `yaml:"password"`
 }
 
 // Default returns a config filled with sensible defaults.
 func Default() *Config {
 	return &Config{
 		Server: ServerConfig{
-			AMQPAddr:     "0.0.0.0:5672",
+			AMQPAddr:     "127.0.0.1:5672",
 			Heartbeat:    60 * time.Second,
 			MaxFrameSize: 131072,
 			Vhost:        "/",
@@ -50,15 +52,14 @@ func Default() *Config {
 			Password:     "guest",
 		},
 		Storage: StorageConfig{
-			Path:         "./data",
-			SyncInterval: 10 * time.Millisecond,
+			Path: "./data", SyncWrites: true,
 		},
 		Logging: LoggingConfig{
 			Level:  "info",
 			Format: "json",
 		},
 		Management: ManagementConfig{
-			Addr: "0.0.0.0:15672",
+			Addr: "127.0.0.1:15672", Username: "guest", Password: "guest",
 		},
 	}
 }

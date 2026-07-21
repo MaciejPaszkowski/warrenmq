@@ -4,9 +4,9 @@ package amqp
 
 // Frame types as defined in AMQP 0.9.1.
 const (
-	FrameMethod   = 1
-	FrameHeader   = 2
-	FrameBody     = 3
+	FrameMethod    = 1
+	FrameHeader    = 2
+	FrameBody      = 3
 	FrameHeartbeat = 8
 )
 
@@ -77,8 +77,8 @@ const (
 
 // Basic methods.
 const (
-	MBasicQos      = 10
-	MBasicQosOk    = 11
+	MBasicQos       = 10
+	MBasicQosOk     = 11
 	MBasicConsume   = 20
 	MBasicConsumeOk = 21
 	MBasicCancel    = 30
@@ -92,6 +92,7 @@ const (
 	MBasicAck       = 80
 	MBasicReject    = 90
 	MBasicRecover   = 110
+	MBasicRecoverOk = 111
 	MBasicNack      = 120
 )
 
@@ -104,7 +105,7 @@ const (
 // Delivery modes.
 const (
 	DeliveryNonPersistent = 1
-	DeliveryPersistent     = 2
+	DeliveryPersistent    = 2
 )
 
 // Exchange types.

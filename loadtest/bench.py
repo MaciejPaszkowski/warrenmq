@@ -6,7 +6,7 @@ using the pika library.
 
 Usage:
     python3 bench.py --count 100000 --producers 4 --consumers 4
-    python3 bench.py --broker amqp://guest:guest@localhost:5672// --durable
+    python3 bench.py --broker amqp://guest:guest@localhost:5672/%2F --durable
 
 Requires: pip install -r requirements.txt
 """
@@ -173,7 +173,7 @@ def pct(values, p):
 
 def main():
     ap = argparse.ArgumentParser(description="warrenmq load test")
-    ap.add_argument("--broker", default="amqp://guest:guest@localhost:5672//")
+    ap.add_argument("--broker", default="amqp://guest:guest@localhost:5672/%2F")
     ap.add_argument("--queue", default="loadtest")
     ap.add_argument("--count", type=int, default=10000, help="number of messages")
     ap.add_argument("--size", type=int, default=64, help="payload size in bytes")

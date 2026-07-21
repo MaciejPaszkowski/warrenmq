@@ -24,17 +24,19 @@ set -euo pipefail
 CONFIG_FILE="configs/mqserver.yaml"
 
 # ---- factory defaults ----
-DEF_AMQP_ADDR="0.0.0.0:5672"
+DEF_AMQP_ADDR="127.0.0.1:5672"
 DEF_HEARTBEAT="60s"
 DEF_MAX_FRAME_SIZE="131072"
 DEF_VHOST="/"
 DEF_USERNAME="guest"
 DEF_PASSWORD="guest"
 DEF_STORAGE_PATH="/var/lib/warrenmq/data"
-DEF_SYNC_INTERVAL="10ms"
+DEF_SYNC_WRITES="true"
 DEF_LOG_LEVEL="info"
 DEF_LOG_FORMAT="json"
-DEF_MGMT_ADDR="0.0.0.0:15672"
+DEF_MGMT_ADDR="127.0.0.1:15672"
+DEF_MGMT_USERNAME="guest"
+DEF_MGMT_PASSWORD="guest"
 
 # ---- helpers ----
 log()  { echo "[configure] $*" >&2; }
@@ -96,6 +98,7 @@ valid_duration() {
     # accepts e.g. 60s, 10ms, 1m, 200ms
     [[ "$1" =~ ^[0-9]+(ns|us|µs|ms|s|m|h)$ ]]
 }
+valid_bool() { case "$1" in true|false) return 0 ;; *) return 1 ;; esac; }
 
 # prompt with default:  $1=label $2=default  -> reads into $ANS
 ask() {
@@ -117,10 +120,12 @@ CUR_VHOST=$(read_key server vhost "$DEF_VHOST")
 CUR_USERNAME=$(read_key server username "$DEF_USERNAME")
 CUR_PASSWORD=$(read_key server password "$DEF_PASSWORD")
 CUR_STORAGE_PATH=$(read_key storage path "$DEF_STORAGE_PATH")
-CUR_SYNC_INTERVAL=$(read_key storage sync_interval "$DEF_SYNC_INTERVAL")
+CUR_SYNC_WRITES=$(read_key storage sync_writes "$DEF_SYNC_WRITES")
 CUR_LOG_LEVEL=$(read_key logging level "$DEF_LOG_LEVEL")
 CUR_LOG_FORMAT=$(read_key logging format "$DEF_LOG_FORMAT")
 CUR_MGMT_ADDR=$(read_key management addr "$DEF_MGMT_ADDR")
+CUR_MGMT_USERNAME=$(read_key management username "$DEF_MGMT_USERNAME")
+CUR_MGMT_PASSWORD=$(read_key management password "$DEF_MGMT_PASSWORD")
 
 # working copies — modified by flags or interactive prompts
 AMQP_ADDR="$CUR_AMQP_ADDR"
@@ -130,10 +135,12 @@ VHOST="$CUR_VHOST"
 USERNAME="$CUR_USERNAME"
 PASSWORD="$CUR_PASSWORD"
 STORAGE_PATH="$CUR_STORAGE_PATH"
-SYNC_INTERVAL="$CUR_SYNC_INTERVAL"
+SYNC_WRITES="$CUR_SYNC_WRITES"
 LOG_LEVEL="$CUR_LOG_LEVEL"
 LOG_FORMAT="$CUR_LOG_FORMAT"
 MGMT_ADDR="$CUR_MGMT_ADDR"
+MGMT_USERNAME="$CUR_MGMT_USERNAME"
+MGMT_PASSWORD="$CUR_MGMT_PASSWORD"
 
 usage() {
     cat <<EOF
@@ -155,12 +162,12 @@ Options (non-interactive):
   --mgmt-addr <host:port>  management API address
   --mgmt-port <port>       management API port
   --storage-path <path>    BadgerDB data directory
-  --sync-interval <dur>    e.g. 10ms, 0, 50ms
+  --sync-writes <bool>     true for strict durability, false for throughput
   --heartbeat <dur>        e.g. 60s, 0
   --max-frame-size <n>    AMQP max frame size in bytes
   --vhost <path>           virtual host (default /)
-  --username <user>        PLAIN username (reserved, see docs)
-  --password <pass>        PLAIN password (reserved, see docs)
+  --username <user>        PLAIN username
+  --password <pass>        PLAIN password
   --log-level <lvl>        debug | info | warn | error
   --log-format <fmt>       json | text
 EOF
@@ -181,7 +188,7 @@ while [ $# -gt 0 ]; do
             split_hostport "$MGMT_ADDR"
             MGMT_ADDR="${HOST}:$2"; INTERACTIVE=0; shift 2 ;;
         --storage-path) STORAGE_PATH="$2"; INTERACTIVE=0; shift 2 ;;
-        --sync-interval) SYNC_INTERVAL="$2"; INTERACTIVE=0; shift 2 ;;
+        --sync-writes) SYNC_WRITES="$2"; INTERACTIVE=0; shift 2 ;;
         --heartbeat) HEARTBEAT="$2"; INTERACTIVE=0; shift 2 ;;
         --max-frame-size) MAX_FRAME_SIZE="$2"; INTERACTIVE=0; shift 2 ;;
         --vhost) VHOST="$2"; INTERACTIVE=0; shift 2 ;;
@@ -206,9 +213,9 @@ if [ "$DO_RESET" -eq 1 ]; then
     AMQP_ADDR="$DEF_AMQP_ADDR"; HEARTBEAT="$DEF_HEARTBEAT"
     MAX_FRAME_SIZE="$DEF_MAX_FRAME_SIZE"; VHOST="$DEF_VHOST"
     USERNAME="$DEF_USERNAME"; PASSWORD="$DEF_PASSWORD"
-    STORAGE_PATH="$DEF_STORAGE_PATH"; SYNC_INTERVAL="$DEF_SYNC_INTERVAL"
+    STORAGE_PATH="$DEF_STORAGE_PATH"; SYNC_WRITES="$DEF_SYNC_WRITES"
     LOG_LEVEL="$DEF_LOG_LEVEL"; LOG_FORMAT="$DEF_LOG_FORMAT"
-    MGMT_ADDR="$DEF_MGMT_ADDR"
+    MGMT_ADDR="$DEF_MGMT_ADDR"; MGMT_USERNAME="$DEF_MGMT_USERNAME"; MGMT_PASSWORD="$DEF_MGMT_PASSWORD"
     INTERACTIVE=0
     log "resetting to factory defaults"
 fi
@@ -227,10 +234,12 @@ EOF
     ask "PLAIN username" "$USERNAME"; USERNAME="$ANS"
     ask "PLAIN password" "$PASSWORD"; PASSWORD="$ANS"
     ask "Storage path (BadgerDB)" "$STORAGE_PATH"; STORAGE_PATH="$ANS"
-    ask "Storage sync interval (e.g. 10ms)" "$SYNC_INTERVAL"; SYNC_INTERVAL="$ANS"
+    ask "Synchronous storage writes (true|false)" "$SYNC_WRITES"; SYNC_WRITES="$ANS"
     ask "Log level (debug|info|warn|error)" "$LOG_LEVEL"; LOG_LEVEL="$ANS"
     ask "Log format (json|text)" "$LOG_FORMAT"; LOG_FORMAT="$ANS"
     ask "Management API address (host:port)" "$MGMT_ADDR"; MGMT_ADDR="$ANS"
+    ask "Management username" "$MGMT_USERNAME"; MGMT_USERNAME="$ANS"
+    ask "Management password" "$MGMT_PASSWORD"; MGMT_PASSWORD="$ANS"
     echo
 fi
 
@@ -240,7 +249,7 @@ split_hostport "$MGMT_ADDR";  valid_port "$PORT"  || die "invalid management por
 valid_log_level "$LOG_LEVEL"  || die "invalid log level: $LOG_LEVEL (debug|info|warn|error)"
 valid_log_format "$LOG_FORMAT" || die "invalid log format: $LOG_FORMAT (json|text)"
 valid_duration "$HEARTBEAT"   || die "invalid heartbeat: $HEARTBEAT (e.g. 60s, 0)"
-valid_duration "$SYNC_INTERVAL" || die "invalid sync_interval: $SYNC_INTERVAL (e.g. 10ms, 0)"
+valid_bool "$SYNC_WRITES" || die "invalid sync_writes: $SYNC_WRITES (true|false)"
 [[ "$MAX_FRAME_SIZE" =~ ^[0-9]+$ ]] && [ "$MAX_FRAME_SIZE" -ge 4096 ] \
     || die "invalid max_frame_size: $MAX_FRAME_SIZE (>= 4096)"
 [ -n "$STORAGE_PATH" ] || die "storage path cannot be empty"
@@ -263,7 +272,7 @@ server:
 
 storage:
   path: ${STORAGE_PATH}
-  sync_interval: ${SYNC_INTERVAL}
+  sync_writes: ${SYNC_WRITES}
 
 logging:
   level: ${LOG_LEVEL}
@@ -271,6 +280,8 @@ logging:
 
 management:
   addr: ${MGMT_ADDR}
+  username: ${MGMT_USERNAME}
+  password: ${MGMT_PASSWORD}
 EOF
 
 log "wrote $CONFIG_FILE"

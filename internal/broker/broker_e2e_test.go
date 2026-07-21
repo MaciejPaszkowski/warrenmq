@@ -3,6 +3,7 @@ package broker
 import (
 	"bytes"
 	"context"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -16,20 +17,20 @@ import (
 
 // fakeChannel captures deliveries instead of writing to a socket.
 type fakeChannel struct {
-	mu     sync.Mutex
-	tag    int
+	mu      sync.Mutex
+	tag     int
 	deliver []fakeDeliver
 	nextTag uint64
 }
 
 type fakeDeliver struct {
-	tag        string
-	delivery   uint64
+	tag         string
+	delivery    uint64
 	redelivered bool
 	exchange    string
 	routingKey  string
-	props      *amqp.MessageProperties
-	body       []byte
+	props       *amqp.MessageProperties
+	body        []byte
 }
 
 func (f *fakeChannel) Deliver(tag string, delivery uint64, redelivered bool, exchange, routingKey string, props *amqp.MessageProperties, body []byte) error {
@@ -38,8 +39,14 @@ func (f *fakeChannel) Deliver(tag string, delivery uint64, redelivered bool, exc
 	f.deliver = append(f.deliver, fakeDeliver{tag, delivery, redelivered, exchange, routingKey, props, body})
 	return nil
 }
-func (f *fakeChannel) NextDeliveryTag() uint64 { f.nextTag++; return f.nextTag }
 func (f *fakeChannel) AckConfirm(uint64)     {}
+func (f *fakeChannel) NackConfirm(uint64)    {}
+func (f *fakeChannel) CanAccept(string) bool { return true }
+func (f *fakeChannel) ReserveUnacked(_, _ string, _, _ uint64, _ uint8) (uint64, bool) {
+	f.nextTag++
+	return f.nextTag, true
+}
+func (f *fakeChannel) ReleaseUnacked(uint64) {}
 
 func newTestBroker(t *testing.T) (*Broker, *storage.Store) {
 	t.Helper()
@@ -47,6 +54,9 @@ func newTestBroker(t *testing.T) (*Broker, *storage.Store) {
 	_ = os.RemoveAll(dir)
 	store, err := storage.Open(dir)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureSchema(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.Close() })
@@ -135,5 +145,122 @@ func TestPublishDirectAndConsume(t *testing.T) {
 	}
 	if d.props.ContentType != "application/json" {
 		t.Errorf("content-type mismatch: %q", d.props.ContentType)
+	}
+}
+
+func TestPersistentFanoutPayloadSurvivesFirstQueueSettlement(t *testing.T) {
+	b, _ := newTestBroker(t)
+	if err := b.DeclareExchange("events", amqp.ExchangeFanout, false, true, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"q1", "q2"} {
+		if _, err := b.DeclareQueue(name, false, true, false, false, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.BindQueue(name, "events", "", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body := []byte("shared payload")
+	props := &amqp.MessageProperties{DeliveryMode: amqp.DeliveryPersistent}
+	if err := b.Publish("events", "", props, body); err != nil {
+		t.Fatal(err)
+	}
+	first := &fakeChannel{}
+	if err := b.AddConsumer(&Consumer{Tag: "c1", Queue: "q1", Channel: first, NoAck: true}); err != nil {
+		t.Fatal(err)
+	}
+	b.Dispatch()
+	second := &fakeChannel{}
+	if err := b.AddConsumer(&Consumer{Tag: "c2", Queue: "q2", Channel: second, NoAck: true}); err != nil {
+		t.Fatal(err)
+	}
+	b.Dispatch()
+	if len(first.deliver) != 1 || len(second.deliver) != 1 {
+		t.Fatalf("expected one delivery per queue, got %d and %d", len(first.deliver), len(second.deliver))
+	}
+	if !bytes.Equal(second.deliver[0].body, body) {
+		t.Fatalf("second queue payload mismatch: %q", second.deliver[0].body)
+	}
+}
+
+func TestNackRequeueRedeliversWithoutRestart(t *testing.T) {
+	b, store := newTestBroker(t)
+	if _, err := b.DeclareQueue("jobs", false, true, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	props := &amqp.MessageProperties{DeliveryMode: amqp.DeliveryPersistent}
+	if err := b.Publish("", "jobs", props, []byte("job")); err != nil {
+		t.Fatal(err)
+	}
+	consumer := &fakeChannel{}
+	if err := b.AddConsumer(&Consumer{Tag: "c1", Queue: "jobs", Channel: consumer}); err != nil {
+		t.Fatal(err)
+	}
+	b.Dispatch()
+	index, err := store.QueueIndex("jobs")
+	if err != nil || len(index) != 1 {
+		t.Fatalf("queue index: %v, %v", index, err)
+	}
+	if err := b.Nack("jobs", index[0].Seq, index[0].MsgID, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	b.Dispatch()
+	if len(consumer.deliver) != 2 {
+		t.Fatalf("expected redelivery, got %d deliveries", len(consumer.deliver))
+	}
+	if !consumer.deliver[1].redelivered {
+		t.Fatal("expected redelivered flag")
+	}
+}
+
+func TestRestartRedeliversInflightMessage(t *testing.T) {
+	dir := t.TempDir()
+	store, err := storage.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureSchema(); err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	b := New(store, log)
+	if err := b.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.DeclareQueue("jobs", false, true, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Publish("", "jobs", &amqp.MessageProperties{DeliveryMode: amqp.DeliveryPersistent}, []byte("job")); err != nil {
+		t.Fatal(err)
+	}
+	first := &fakeChannel{}
+	if err := b.AddConsumer(&Consumer{Tag: "c1", Queue: "jobs", Channel: first}); err != nil {
+		t.Fatal(err)
+	}
+	b.Dispatch()
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err = storage.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.EnsureSchema(); err != nil {
+		t.Fatal(err)
+	}
+	recovered := New(store, log)
+	if err := recovered.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	second := &fakeChannel{}
+	if err := recovered.AddConsumer(&Consumer{Tag: "c2", Queue: "jobs", Channel: second, NoAck: true}); err != nil {
+		t.Fatal(err)
+	}
+	recovered.Dispatch()
+	if len(second.deliver) != 1 || !second.deliver[0].redelivered {
+		t.Fatalf("expected one redelivery after restart, got %#v", second.deliver)
 	}
 }

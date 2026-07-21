@@ -1,5 +1,5 @@
 server:
-  amqp_addr: 0.0.0.0:5672
+  amqp_addr: 127.0.0.1:5672
   heartbeat: 60s
   max_frame_size: 131072
   vhost: /
@@ -8,11 +8,13 @@ server:
 
 storage:
   path: /var/lib/warrenmq/data
-  sync_interval: 10ms
+  sync_writes: true
 
 logging:
   level: info
   format: json
 
 management:
-  addr: 0.0.0.0:15672
+  addr: 127.0.0.1:15672
+  username: guest
+  password: guest

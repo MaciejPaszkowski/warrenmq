@@ -301,7 +301,10 @@ func NewWriter() *Writer { return &Writer{} }
 
 func (w *Writer) Bytes() []byte { return w.buf }
 
-func (w *Writer) WriteByte(b byte) { w.buf = append(w.buf, b) }
+func (w *Writer) WriteByte(b byte) error {
+	w.buf = append(w.buf, b)
+	return nil
+}
 
 func (w *Writer) WriteUint8(v uint8) { w.buf = append(w.buf, v) }
 

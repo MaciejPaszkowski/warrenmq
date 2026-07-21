@@ -162,5 +162,8 @@ func EncodeBasicReturn(code uint16, text, exchange, routingKey string) []byte {
 // EncodeBasicQosOk builds the Basic.QosOk method args.
 func EncodeBasicQosOk() []byte { return nil }
 
+// EncodeBasicRecoverOk builds the Basic.RecoverOk method args.
+func EncodeBasicRecoverOk() []byte { return nil }
+
 // EncodeConfirmSelectOk builds the Confirm.SelectOk method args.
 func EncodeConfirmSelectOk() []byte { return nil }

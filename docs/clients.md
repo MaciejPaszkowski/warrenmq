@@ -16,11 +16,12 @@ amqp://<user>:<password>@<host>:<port>/<vhost>
 Defaults shipped by warrenmq:
 
 ```
-amqp://guest:guest@localhost:5672//
+amqp://guest:guest@localhost:5672/%2F
 ```
 
-warrenmq accepts any vhost and any PLAIN credentials today (see
-[Security](operations.md#authentication--security)).
+warrenmq validates the configured PLAIN credentials and virtual host. Protect
+the plaintext AMQP connection with network isolation or a trusted TLS tunnel
+(see [Security](operations.md#authentication--security)).
 
 ---
 
@@ -92,7 +93,7 @@ import asyncio
 import aio_pika
 
 async def main():
-    conn = await aio_pika.connect("amqp://guest:guest@localhost:5672//")
+    conn = await aio_pika.connect("amqp://guest:guest@localhost:5672/%2F")
     async with conn:
         ch = await conn.channel()
         q = await ch.declare_queue("tasks", durable=True)
@@ -128,7 +129,7 @@ Install: `pip install celery`.
 ```python
 from celery import Celery
 
-app = Celery("myapp", broker="amqp://guest:guest@localhost:5672//",
+app = Celery("myapp", broker="amqp://guest:guest@localhost:5672/%2F",
             backend="rpc://")
 
 @app.task

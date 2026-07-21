@@ -6,7 +6,21 @@ storage). All numbers below were measured with the included
 `loadtest/bench.py` harness, which publishes and consumes messages over
 AMQP 0.9.1 using the `pika` Python client.
 
-## Test environment
+## Version 0.2.0 strict-durability check
+
+The 0.2.0 release was checked on 2026-07-21 with Go 1.25,
+`storage.sync_writes=true`, one producer, one consumer, and 10,000 durable
+64-byte messages:
+
+| Publish | Consume | Latency avg | Latency p99 |
+|--------:|--------:|------------:|------------:|
+| 4,424 msg/s | 2,942 msg/s | 88.06 ms | 143.86 ms |
+
+These results exercise a stricter durability boundary and are not directly
+comparable with the historical 0.1.0 results below, which used asynchronous
+BadgerDB writes.
+
+## Historical 0.1.0 test environment
 
 | Item | Value |
 |------|-------|
@@ -38,7 +52,7 @@ are sequential and independent.
 
 ## Scenarios
 
-All scenarios use the default broker URL `amqp://guest:guest@localhost:5672//`
+All scenarios use the default broker URL `amqp://guest:guest@localhost:5672/%2F`
 and a single queue named `loadtest` (durable unless `--transient` is set).
 
 | # | Scenario | Count | Producers | Consumers | Payload | Persistence |
@@ -111,7 +125,7 @@ Each `*.json` file contains the full structured result
   fastest AMQP client. A Go or `aio-pika` based client would likely push the
   broker harder and expose higher ceilings.
 - The broker was configured with the default BadgerDB options
-  (`SyncWrites=false`, no compression). Tuning `sync_interval` and enabling
+  (`SyncWrites=false`, no compression). Enabling synchronous writes
   compression would trade throughput for durability/space differently.
 - Single node only — there is no clustering, so these numbers do not
   account for replication overhead.

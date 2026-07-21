@@ -6,19 +6,31 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 )
 
 type cli struct {
 	mgmtAddr string
-	client    *http.Client
+	client   *http.Client
+	username string
+	password string
 }
 
 func main() {
 	addr := flag.String("addr", "http://localhost:15672", "management API base URL")
 	flag.Parse()
-	c := cli{mgmtAddr: strings.TrimRight(*addr, "/"), client: &http.Client{}}
+	c := cli{
+		mgmtAddr: strings.TrimRight(*addr, "/"), client: &http.Client{},
+		username: os.Getenv("WARRENMQ_USERNAME"), password: os.Getenv("WARRENMQ_PASSWORD"),
+	}
+	if c.username == "" {
+		c.username = "guest"
+	}
+	if c.password == "" {
+		c.password = "guest"
+	}
 
 	args := flag.Args()
 	if len(args) == 0 {
@@ -101,12 +113,21 @@ Flags:
 }
 
 func (c cli) get(path string) ([]byte, error) {
-	resp, err := c.client.Get(c.mgmtAddr + path)
+	req, err := http.NewRequest(http.MethodGet, c.mgmtAddr+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	return io.ReadAll(resp.Body)
+}
+
+func (c cli) do(req *http.Request) (*http.Response, error) {
+	req.SetBasicAuth(c.username, c.password)
+	return c.client.Do(req)
 }
 
 func (c cli) overview() {
@@ -146,8 +167,8 @@ func (c cli) listBindings() {
 }
 
 func (c cli) purge(queue string) {
-	req, _ := http.NewRequest(http.MethodPost, c.mgmtAddr+"/api/queues/"+queue+"/purge", nil)
-	resp, err := c.client.Do(req)
+	req, _ := http.NewRequest(http.MethodPost, c.mgmtAddr+"/api/queues/"+url.PathEscape(queue)+"/purge", nil)
+	resp, err := c.do(req)
 	if err != nil {
 		fmt.Println("error:", err)
 		os.Exit(1)
@@ -158,8 +179,8 @@ func (c cli) purge(queue string) {
 }
 
 func (c cli) deleteQueue(queue string) {
-	req, _ := http.NewRequest(http.MethodDelete, c.mgmtAddr+"/api/queues/"+queue, nil)
-	resp, err := c.client.Do(req)
+	req, _ := http.NewRequest(http.MethodDelete, c.mgmtAddr+"/api/queues/"+url.PathEscape(queue), nil)
+	resp, err := c.do(req)
 	if err != nil {
 		fmt.Println("error:", err)
 		os.Exit(1)

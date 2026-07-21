@@ -8,7 +8,7 @@ import time
 
 from celery import Celery
 
-app = Celery("warrenmqtest", broker="amqp://guest:guest@localhost:5672//", backend="rpc://")
+app = Celery("warrenmqtest", broker="amqp://guest:guest@localhost:5672/%2F", backend="rpc://")
 
 
 @app.task
