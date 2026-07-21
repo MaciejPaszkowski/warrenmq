@@ -118,6 +118,7 @@ var ErrNotFound = errors.New("storage: not found")
 // Store wraps a BadgerDB instance with high-level broker operations.
 type Store struct {
 	db    *badger.DB
+	path  string
 	mu    sync.Mutex
 	stopc chan struct{}
 }
@@ -137,7 +138,7 @@ func Open(path string, syncWrites ...bool) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open badger: %w", err)
 	}
-	s := &Store{db: db, stopc: make(chan struct{})}
+	s := &Store{db: db, path: path, stopc: make(chan struct{})}
 	go s.gcLoop()
 	return s, nil
 }
@@ -150,9 +151,11 @@ func (s *Store) EnsureSchema() error {
 	}
 	switch version {
 	case "":
-		return s.SetVersion("0.2.0")
-	case "0.2.0":
+		return s.SetVersion("0.3.0")
+	case "0.3.0":
 		return nil
+	case "0.2.0":
+		return s.SetVersion("0.3.0")
 	case "0.1.0":
 		return s.migrateV1ToV2()
 	default:
@@ -224,7 +227,7 @@ func (s *Store) migrateV1ToV2() error {
 		if err := setUint64(txn, []byte(prefixMessageSeq), maxID); err != nil {
 			return err
 		}
-		return txn.Set([]byte(prefixVersion), []byte("0.2.0"))
+		return txn.Set([]byte(prefixVersion), []byte("0.3.0"))
 	})
 }
 
@@ -274,6 +277,15 @@ func (s *Store) Version() (string, error) {
 		return "", nil
 	}
 	return v, err
+}
+
+// Path returns the configured BadgerDB directory.
+func (s *Store) Path() string { return s.path }
+
+// Size returns the current LSM and value-log sizes in bytes.
+func (s *Store) Size() int64 {
+	lsm, vlog := s.db.Size()
+	return lsm + vlog
 }
 
 // ---- Exchanges ----
@@ -504,6 +516,66 @@ func (s *Store) PublishPersistent(m *MessageRecord, queues []string) ([]QueueEnt
 			entries = append(entries, QueueEntry{Queue: queue, Index: index})
 		}
 		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+// DeadLetter atomically removes one source queue reference and publishes a
+// cloned message to all target queues. Cloning is required because x-death is
+// specific to the source queue and the original payload may have other refs.
+func (s *Store) DeadLetter(sourceQueue string, sourceSeq, sourceMsgID uint64, message *MessageRecord, targetQueues []string) ([]QueueEntry, error) {
+	if len(targetQueues) == 0 {
+		return nil, errors.New("storage: dead-letter has no target queues")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entries := make([]QueueEntry, 0, len(targetQueues))
+	err := s.db.Update(func(txn *badger.Txn) error {
+		sourceKey := indexKey(sourceQueue, sourceSeq)
+		item, err := txn.Get(sourceKey)
+		if err != nil {
+			return err
+		}
+		var source *IndexRecord
+		if err := item.Value(func(value []byte) error { source = decodeIndex(value); return nil }); err != nil {
+			return err
+		}
+		if source.MsgID != sourceMsgID {
+			return fmt.Errorf("message mismatch for %s/%d", sourceQueue, sourceSeq)
+		}
+
+		newID, err := incrementUint64(txn, []byte(prefixMessageSeq))
+		if err != nil {
+			return err
+		}
+		message.ID = newID
+		message.RefCount = uint32(len(targetQueues))
+		encoded, err := json.Marshal(message)
+		if err != nil {
+			return err
+		}
+		if err := txn.Set(messageKey(newID), encoded); err != nil {
+			return err
+		}
+		now := time.Now().UnixMilli()
+		for _, queue := range targetQueues {
+			seq, err := incrementUint64(txn, seqKey(queue))
+			if err != nil {
+				return err
+			}
+			index := &IndexRecord{MsgID: newID, State: IndexReady, Seq: seq, EnqueuedAt: now}
+			if err := txn.Set(indexKey(queue, seq), encodeIndex(index)); err != nil {
+				return err
+			}
+			entries = append(entries, QueueEntry{Queue: queue, Index: index})
+		}
+		if err := txn.Delete(sourceKey); err != nil {
+			return err
+		}
+		return releaseMessageRef(txn, sourceMsgID)
 	})
 	if err != nil {
 		return nil, err

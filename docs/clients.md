@@ -166,6 +166,32 @@ print(result.get(timeout=10))   # -> 5
 - For `--concurrency>1` use the prefork pool (`-P prefork`, the default);
   on macOS development machines `-P solo` is often easiest for debugging.
 
+### Production single-worker settings
+
+Use concurrency one, prefetch one, late acknowledgement, rejection on worker
+loss, persistent JSON messages, and publisher confirms. Application failures
+should use Celery retry/backoff; broker redelivery is reserved for worker loss
+and bounded by `x-delivery-limit`.
+
+```python
+app.conf.update(
+    worker_concurrency=1,
+    worker_prefetch_multiplier=1,
+    task_acks_late=True,
+    task_reject_on_worker_lost=True,
+    task_default_delivery_mode="persistent",
+    task_serializer="json",
+    accept_content=["json"],
+    broker_transport_options={"confirm_publish": True},
+)
+```
+
+Every task must carry a stable task ID. Store it under a unique database key
+and commit the business effect and `succeeded` execution status in the same
+transaction. A redelivery after the commit but before ACK must return the stored
+result without repeating the effect. See the complete
+[`examples/flask_celery`](../examples/flask_celery/README.md) implementation.
+
 ---
 
 ## Exchanges and routing
@@ -207,13 +233,20 @@ ch.basic_publish(exchange="hdr", routing_key="",
 
 ## Dead-letter exchange (DLX)
 
-Declare a queue with a DLX argument. (Note: the broker accepts the argument
-but actively routing to the DLX on reject/TTL is not fully implemented yet —
-see [Known limitations](operations.md#known-limitations).)
+Declare durable task, dead-letter exchange, and failed queues. An explicit
+reject/NACK without requeue uses reason `rejected`; exhausting the delivery
+limit uses `delivery_limit`. Both add or update `x-death`.
 
 ```python
-args = {"x-dead-letter-exchange": "dlx", "x-message-ttl": 60000}
-ch.queue_declare(queue="jobs", durable=True, arguments=args)
+ch.exchange_declare(exchange="tasks.dlx", exchange_type="direct", durable=True)
+ch.queue_declare(queue="tasks.failed", durable=True)
+ch.queue_bind(queue="tasks.failed", exchange="tasks.dlx", routing_key="failed")
+args = {
+    "x-dead-letter-exchange": "tasks.dlx",
+    "x-dead-letter-routing-key": "failed",
+    "x-delivery-limit": 5,
+}
+ch.queue_declare(queue="tasks", durable=True, arguments=args)
 ```
 
 ---
@@ -224,14 +257,15 @@ Use the management HTTP API:
 
 ```python
 import requests
-print(requests.get("http://localhost:15672/api/queues").json())
-print(requests.get("http://localhost:15672/api/overview").json())
+auth = ("management-user", "management-password")
+print(requests.get("http://localhost:15672/api/queues", auth=auth).json())
+print(requests.get("http://localhost:15672/api/overview", auth=auth).json())
 ```
 
 Or from the shell:
 
 ```bash
-curl http://localhost:15672/api/queues | jq
+curl -u management-user:management-password http://localhost:15672/api/queues | jq
 ```
 
 ---

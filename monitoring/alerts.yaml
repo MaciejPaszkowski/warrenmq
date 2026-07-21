@@ -1,0 +1,44 @@
+groups:
+  - name: warrenmq
+    rules:
+      - alert: WarrenMQUnexpectedConsumerCount
+        expr: warrenmq_queue_consumers{queue="tasks"} != 1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: The tasks queue does not have exactly one consumer
+      - alert: WarrenMQOldestTaskOverSLA
+        expr: warrenmq_queue_oldest_message_age_seconds{queue="tasks"} > 300
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: The oldest task is older than the five-minute SLA
+      - alert: WarrenMQDeadLetterQueueNotEmpty
+        expr: warrenmq_queue_ready{queue="tasks.failed"} > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: The task dead-letter queue is not empty
+      - alert: WarrenMQStorageFailure
+        expr: increase(warrenmq_storage_failures_total[5m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: WarrenMQ reported a storage operation failure
+      - alert: WarrenMQLowDiskSpace
+        expr: warrenmq_storage_free_ratio < 0.20
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: Less than 20 percent of the broker filesystem is free
+      - alert: WarrenMQNotReady
+        expr: probe_success{job="warrenmq-readiness"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: The WarrenMQ readiness endpoint is unavailable

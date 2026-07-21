@@ -3,6 +3,10 @@ package amqp
 // Table is an AMQP field table (ordered-ish map[string]interface{}).
 type Table map[string]interface{}
 
+// Timestamp represents an AMQP timestamp field. It is distinct from int64 so
+// field tables can encode it with the AMQP 'T' type marker.
+type Timestamp int64
+
 // MessageProperties holds the AMQP basic.properties fields.
 type MessageProperties struct {
 	ContentType     string
@@ -12,7 +16,7 @@ type MessageProperties struct {
 	Priority        uint8
 	CorrelationID   string
 	ReplyTo         string
-	Expiration     string
+	Expiration      string
 	MessageID       string
 	Timestamp       int64
 	Type            string
@@ -25,12 +29,12 @@ type MessageProperties struct {
 const (
 	PropContentType     = 1 << 15
 	PropContentEncoding = 1 << 14
-	PropHeaders        = 1 << 13
-	PropDeliveryMode   = 1 << 12
-	PropPriority       = 1 << 11
-	PropCorrelationID  = 1 << 10
+	PropHeaders         = 1 << 13
+	PropDeliveryMode    = 1 << 12
+	PropPriority        = 1 << 11
+	PropCorrelationID   = 1 << 10
 	PropReplyTo         = 1 << 9
-	PropExpiration     = 1 << 8
+	PropExpiration      = 1 << 8
 	PropMessageID       = 1 << 7
 	PropTimestamp       = 1 << 6
 	PropType            = 1 << 5

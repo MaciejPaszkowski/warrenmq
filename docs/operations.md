@@ -89,6 +89,7 @@ server:
   vhost: /
   username: guest
   password: guest
+  # username_file and password_file override inline values when configured
 
 storage:
   path: /var/lib/warrenmq/data
@@ -113,12 +114,14 @@ management:
 | `server.max_frame_size` | `131072` | Maximum AMQP frame size advertised in `Connection.Tune` |
 | `server.vhost` | `/` | The only virtual host accepted by the broker |
 | `server.username` / `server.password` | `guest` / `guest` | PLAIN credentials (see Security) |
+| `server.username_file` / `server.password_file` | empty | Docker/Kubernetes secret files; override inline values |
 | `storage.path` | `/var/lib/warrenmq/data` | BadgerDB data directory |
 | `storage.sync_writes` | `true` | Synchronize BadgerDB commits for strict durability |
 | `logging.level` | `info` | Log verbosity |
 | `logging.format` | `json` | Log output format |
 | `management.addr` | `127.0.0.1:15672` | Management HTTP API address |
 | `management.username` / `management.password` | `guest` / `guest` | HTTP Basic credentials |
+| `management.username_file` / `management.password_file` | empty | Management secret files; override inline values |
 
 ### Environment variables
 
@@ -247,6 +250,11 @@ Recommendations until native TLS lands:
   ```
 - Put the management API behind an authenticated reverse proxy (nginx,
   Caddy) in any shared environment.
+- Use `username_file` and `password_file` with Docker or Kubernetes secrets.
+  Secret files take precedence over inline values and only one final newline
+  is removed.
+- Do not publish port 5672 from the production container network. Cross-host
+  traffic requires a VPN or trusted TLS proxy.
 
 ---
 
@@ -275,6 +283,7 @@ JSON over HTTP on `management.addr` (default `:15672`).
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/healthz` | health check, returns `{"status":"ok"}` |
+| `GET` | `/readyz` | schema, storage readability, and data-path readiness |
 | `GET` | `/api/overview` | broker overview (product, version, queue_count, ready_messages) |
 | `GET` | `/api/exchanges` | list all exchanges |
 | `GET` | `/api/queues` | list all queues with stats |
@@ -321,13 +330,22 @@ Flags:
 
 ### Prometheus
 
-Scrape `/metrics` on the management port. Exposed gauges:
+Scrape the authenticated `/metrics` endpoint on the management port. Metrics
+include per-queue ready, in-flight, consumer, oldest-message-age gauges and
+publish, confirm, deliver, ACK, reject, requeue, redelivery, dead-letter, and
+dead-letter-failure counters. Global series cover authentication/storage
+failures, process start time, storage size, and filesystem free space.
 
 | Metric | Description |
 |--------|-------------|
 | `warrenmq_queues_total` | total number of queues |
 | `warrenmq_ready_messages_total` | ready messages across all queues |
 | `warrenmq_consumers_total` | active consumers across all queues |
+| `warrenmq_queue_oldest_message_age_seconds` | age of the oldest ready message by queue |
+| `warrenmq_queue_dead_lettered_total` | dead-letter operations by source queue |
+| `warrenmq_auth_failures_total` | rejected AMQP and management authentications |
+| `warrenmq_storage_failures_total` | failed storage operations |
+| `warrenmq_storage_free_ratio` | available filesystem fraction |
 
 Example `prometheus.yml` snippet:
 
@@ -339,11 +357,15 @@ scrape_configs:
     metrics_path: /metrics
 ```
 
+Alert rules are provided in [`monitoring/alerts.yaml`](../monitoring/alerts.yaml).
+The readiness alert expects a Prometheus blackbox job named
+`warrenmq-readiness` probing `/readyz`.
+
 ### Health check
 
-`GET /healthz` returns `200 {"status":"ok"}` when the process is alive and
-serving. Use it for Docker `HEALTHCHECK`, Kubernetes liveness/readiness
-probes or load-balancer checks.
+`GET /healthz` is liveness only. `GET /readyz` returns 200 only after storage
+schema 0.3.0 can be read and the configured data path is available. Use them as
+separate liveness and readiness probes.
 
 ### Logs
 
@@ -357,33 +379,34 @@ AMQP frames and method dispatch.
 
 The entire broker state lives in `storage.path` (a BadgerDB directory).
 
-### Backup (online)
+### Cold backup
 
-BadgerDB is append-only; copying the directory while the broker is running
-may capture a slightly inconsistent snapshot. For a clean backup, either:
+Stop publication, drain or record expected task IDs, then stop the broker
+cleanly. The guarded backup produces a gzip archive with the BadgerDB files,
+broker and schema versions, UTC timestamp, manifest, and per-file SHA-256:
 
-1. **Stop the broker** and copy the directory:
-   ```bash
-   systemctl stop warrenmq
-   tar czf warrenmq-$(date +%F).tar.gz -C /var/lib/warrenmq data
-   systemctl start warrenmq
-   ```
-2. **Use the management API** to export queue/exchange/binding definitions
-   (planned; for now use the filesystem backup).
+```bash
+systemctl stop warrenmq
+scripts/backup.sh /var/lib/warrenmq/data /srv/backups/warrenmq-$(date +%F).tar.gz
+scripts/verify_backup.sh /srv/backups/warrenmq-$(date +%F).tar.gz
+systemctl start warrenmq
+```
+
+Never copy the live data directory. Store backups encrypted off-host and apply
+a documented retention policy.
 
 ### Restore
 
 ```bash
 systemctl stop warrenmq
-rm -rf /var/lib/warrenmq/data
-tar xzf warrenmq-<date>.tar.gz -C /var/lib/warrenmq
-chown -R warrenmq:warrenmq /var/lib/warrenmq
-systemctl start warrenmq
+install -d -o warrenmq -g warrenmq /var/lib/warrenmq/restore-target
+scripts/restore.sh /srv/backups/warrenmq-2026-07-21.tar.gz /var/lib/warrenmq/restore-target
+# Point storage.path at restore-target, start, and run application integrity checks.
 ```
 
-On startup the broker replays durable exchanges, queues, bindings and
-in-flight messages from BadgerDB (messages that were delivered but not yet
-acked are requeued).
+Restore refuses incompatible schemas, invalid checksums, unsafe archive paths,
+symlink targets, relative/ambiguous paths, and non-empty targets. On startup the
+broker replays durable topology and requeues in-flight messages.
 
 ### Disaster-recovery notes
 

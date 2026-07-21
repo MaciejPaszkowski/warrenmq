@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/maciej/warrenmq/internal/broker"
@@ -32,6 +35,7 @@ func New(addr string, b *broker.Broker, store *storage.Store, username, password
 		IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20,
 	}
 	mux.HandleFunc("/healthz", s.healthz)
+	mux.HandleFunc("/readyz", s.readyz)
 	mux.Handle("/api/overview", s.requireAuth(http.HandlerFunc(s.overview)))
 	mux.Handle("/api/exchanges", s.requireAuth(http.HandlerFunc(s.listExchanges)))
 	mux.Handle("/api/queues", s.requireAuth(http.HandlerFunc(s.listQueues)))
@@ -39,6 +43,25 @@ func New(addr string, b *broker.Broker, store *storage.Store, username, password
 	mux.Handle("/api/bindings", s.requireAuth(http.HandlerFunc(s.listBindings)))
 	mux.Handle("/metrics", s.requireAuth(http.HandlerFunc(s.metrics)))
 	return s
+}
+
+func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	version, err := s.store.Version()
+	if err != nil {
+		s.b.RecordStorageFailure()
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not_ready", "error": "storage version unavailable"})
+		return
+	}
+	info, err := os.Stat(s.store.Path())
+	if err != nil || !info.IsDir() || version != "0.3.0" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not_ready", "schema_version": version})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ready", "schema_version": version})
 }
 
 func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
@@ -62,7 +85,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"product":        "warrenmq",
-		"version":        "0.2.0",
+		"version":        "0.3.0",
 		"queue_count":    len(qs),
 		"ready_messages": ready,
 	})
@@ -145,6 +168,7 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	qs := s.b.ListQueues()
+	counters, authFailures, storageFailures, startedAt := s.b.MetricsSnapshot()
 	w.Header().Set("Content-Type", "text/plain")
 	ready := 0
 	inFlight := 0
@@ -166,6 +190,72 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "# HELP warrenmq_consumers_total Active consumers.\n")
 	fmt.Fprintf(w, "# TYPE warrenmq_consumers_total gauge\n")
 	fmt.Fprintf(w, "warrenmq_consumers_total %d\n", consumers)
+	metricHelp(w, "warrenmq_process_start_time_seconds", "Process start time as Unix seconds.", "gauge")
+	fmt.Fprintf(w, "warrenmq_process_start_time_seconds %d\n", startedAt.Unix())
+	metricHelp(w, "warrenmq_storage_size_bytes", "BadgerDB storage size in bytes.", "gauge")
+	fmt.Fprintf(w, "warrenmq_storage_size_bytes %d\n", s.store.Size())
+	freeBytes, freeRatio := filesystemFree(s.store.Path())
+	metricHelp(w, "warrenmq_storage_free_bytes", "Free bytes on the storage filesystem.", "gauge")
+	fmt.Fprintf(w, "warrenmq_storage_free_bytes %d\n", freeBytes)
+	metricHelp(w, "warrenmq_storage_free_ratio", "Fraction of storage filesystem space available.", "gauge")
+	fmt.Fprintf(w, "warrenmq_storage_free_ratio %g\n", freeRatio)
+	metricHelp(w, "warrenmq_auth_failures_total", "Rejected AMQP or management authentication attempts.", "counter")
+	fmt.Fprintf(w, "warrenmq_auth_failures_total %d\n", authFailures)
+	metricHelp(w, "warrenmq_storage_failures_total", "Broker storage operation failures.", "counter")
+	fmt.Fprintf(w, "warrenmq_storage_failures_total %d\n", storageFailures)
+
+	queueGauges := []struct {
+		name, help string
+		value      func(broker.QueueInfo) interface{}
+	}{
+		{"warrenmq_queue_ready", "Ready messages in a queue.", func(q broker.QueueInfo) interface{} { return q.Ready }},
+		{"warrenmq_queue_inflight", "In-flight messages in a queue.", func(q broker.QueueInfo) interface{} { return q.InFlight }},
+		{"warrenmq_queue_consumers", "Active consumers on a queue.", func(q broker.QueueInfo) interface{} { return q.Consumers }},
+		{"warrenmq_queue_oldest_message_age_seconds", "Age of the oldest ready message in seconds.", func(q broker.QueueInfo) interface{} { return q.OldestMessageAgeSeconds }},
+	}
+	for _, gauge := range queueGauges {
+		metricHelp(w, gauge.name, gauge.help, "gauge")
+		for _, q := range qs {
+			fmt.Fprintf(w, "%s{queue=%s} %v\n", gauge.name, strconv.Quote(q.Name), gauge.value(q))
+		}
+	}
+	queueCounters := []struct {
+		name, help string
+		value      func(broker.QueueMetrics) uint64
+	}{
+		{"warrenmq_queue_published_total", "Messages published to a queue.", func(m broker.QueueMetrics) uint64 { return m.Published }},
+		{"warrenmq_queue_confirmed_total", "Publisher-confirmed messages routed to a queue.", func(m broker.QueueMetrics) uint64 { return m.Confirmed }},
+		{"warrenmq_queue_delivered_total", "Message deliveries from a queue.", func(m broker.QueueMetrics) uint64 { return m.Delivered }},
+		{"warrenmq_queue_acked_total", "Acknowledged messages in a queue.", func(m broker.QueueMetrics) uint64 { return m.Acked }},
+		{"warrenmq_queue_rejected_total", "Rejected messages in a queue.", func(m broker.QueueMetrics) uint64 { return m.Rejected }},
+		{"warrenmq_queue_requeued_total", "Requeued messages in a queue.", func(m broker.QueueMetrics) uint64 { return m.Requeued }},
+		{"warrenmq_queue_redelivered_total", "Redeliveries from a queue.", func(m broker.QueueMetrics) uint64 { return m.Redelivered }},
+		{"warrenmq_queue_dead_lettered_total", "Messages dead-lettered from a queue.", func(m broker.QueueMetrics) uint64 { return m.DeadLettered }},
+		{"warrenmq_queue_dead_letter_failures_total", "Failed dead-letter operations for a queue.", func(m broker.QueueMetrics) uint64 { return m.DeadLetterFailures }},
+	}
+	for _, counter := range queueCounters {
+		metricHelp(w, counter.name, counter.help, "counter")
+		for _, q := range qs {
+			fmt.Fprintf(w, "%s{queue=%s} %d\n", counter.name, strconv.Quote(q.Name), counter.value(counters[q.Name]))
+		}
+	}
+}
+
+func metricHelp(w http.ResponseWriter, name, help, metricType string) {
+	fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, metricType)
+}
+
+func filesystemFree(path string) (uint64, float64) {
+	var stats syscall.Statfs_t
+	if err := syscall.Statfs(path, &stats); err != nil {
+		return 0, 0
+	}
+	free := uint64(stats.Bavail) * uint64(stats.Bsize)
+	total := uint64(stats.Blocks) * uint64(stats.Bsize)
+	if total == 0 {
+		return free, 0
+	}
+	return free, float64(free) / float64(total)
 }
 
 func (s *Server) requireAuth(next http.Handler) http.Handler {
@@ -174,6 +264,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 		validUsername := subtle.ConstantTimeCompare([]byte(username), []byte(s.username)) == 1
 		validPassword := subtle.ConstantTimeCompare([]byte(password), []byte(s.password)) == 1
 		if !ok || !validUsername || !validPassword {
+			s.b.RecordAuthFailure()
 			w.Header().Set("WWW-Authenticate", `Basic realm="warrenmq"`)
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return

@@ -37,6 +37,8 @@ type BrokerAccess interface {
 	Nack(queue string, seq, msgID uint64, deliveries uint8, requeue bool) error
 	Notify() <-chan struct{}
 	Dispatch()
+	RecordConfirm(exchange, routingKey string, props *amqp.MessageProperties)
+	RecordAuthFailure()
 }
 
 // Conn wraps a net.Conn and manages its AMQP channels.
@@ -131,7 +133,7 @@ func Handle(c net.Conn, b BrokerAccess, maxFrame uint32, heartbeat time.Duration
 func (c *Conn) sendStart() error {
 	props := amqp.Table{
 		"product":  "warrenmq",
-		"version":  "0.2.0",
+		"version":  "0.3.0",
 		"platform": "go",
 		"capabilities": amqp.Table{
 			"authentication_failure_close": true,
@@ -162,6 +164,7 @@ func (c *Conn) handshake() error {
 		switch t := m.(type) {
 		case *amqp.ConnectionStartOk:
 			if !c.authenticate(t) {
+				c.b.RecordAuthFailure()
 				_ = c.sendConnectionClose(403, "access refused", amqp.ClassConnection, amqp.MConnectionStartOk)
 				return errors.New("access refused")
 			}
@@ -177,6 +180,7 @@ func (c *Conn) handshake() error {
 			}
 		case *amqp.ConnectionOpen:
 			if t.VirtualHost != c.auth.Vhost {
+				c.b.RecordAuthFailure()
 				_ = c.sendConnectionClose(403, "virtual host access refused", amqp.ClassConnection, amqp.MConnectionOpen)
 				return errors.New("virtual host access refused")
 			}
@@ -480,6 +484,7 @@ func (c *Conn) readPublishBody(ch *channel.Channel, p *amqp.BasicPublish, channe
 	}
 	if confirms {
 		ch.AckConfirm(publishSeq)
+		c.b.RecordConfirm(p.Exchange, p.RoutingKey, props)
 	}
 	return nil
 }

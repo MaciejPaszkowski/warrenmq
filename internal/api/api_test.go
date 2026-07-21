@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/maciej/warrenmq/internal/amqp"
@@ -27,6 +28,47 @@ func newTestAPI(t *testing.T) (*Server, *broker.Broker) {
 		t.Fatal(err)
 	}
 	return New("127.0.0.1:0", b, store, "admin", "secret"), b
+}
+
+func TestReadinessChecksStorageSchema(t *testing.T) {
+	server, _ := newTestAPI(t)
+	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	res := httptest.NewRecorder()
+	server.Handler.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", res.Code, res.Body.String())
+	}
+	if !strings.Contains(res.Body.String(), `"schema_version":"0.3.0"`) {
+		t.Fatalf("body = %s", res.Body.String())
+	}
+}
+
+func TestMetricsExposeQueueAndOperationalSeries(t *testing.T) {
+	server, b := newTestAPI(t)
+	if _, err := b.DeclareQueue("tasks", false, true, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Publish("", "tasks", &amqp.MessageProperties{DeliveryMode: amqp.DeliveryPersistent}, []byte("job")); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.SetBasicAuth("admin", "secret")
+	res := httptest.NewRecorder()
+	server.Handler.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("status = %d", res.Code)
+	}
+	for _, expected := range []string{
+		`warrenmq_queue_ready{queue="tasks"} 1`,
+		`warrenmq_queue_published_total{queue="tasks"} 1`,
+		"warrenmq_process_start_time_seconds",
+		"warrenmq_storage_free_ratio",
+		"warrenmq_auth_failures_total",
+	} {
+		if !strings.Contains(res.Body.String(), expected) {
+			t.Errorf("metrics missing %q", expected)
+		}
+	}
 }
 
 func TestManagementRequiresAuthentication(t *testing.T) {

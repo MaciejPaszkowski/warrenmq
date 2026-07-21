@@ -3,6 +3,7 @@ package broker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -262,5 +263,212 @@ func TestRestartRedeliversInflightMessage(t *testing.T) {
 	recovered.Dispatch()
 	if len(second.deliver) != 1 || !second.deliver[0].redelivered {
 		t.Fatalf("expected one redelivery after restart, got %#v", second.deliver)
+	}
+}
+
+func TestRejectDeadLettersPersistentMessageWithDeathHeader(t *testing.T) {
+	b, store := newTestBroker(t)
+	declareDeadLetterTopology(t, b, 5)
+	if err := b.Publish("", "tasks", &amqp.MessageProperties{DeliveryMode: amqp.DeliveryPersistent, Headers: amqp.Table{"task": "send"}}, []byte("job")); err != nil {
+		t.Fatal(err)
+	}
+	consumer := &fakeChannel{}
+	if err := b.AddConsumer(&Consumer{Tag: "worker", Queue: "tasks", Channel: consumer}); err != nil {
+		t.Fatal(err)
+	}
+	b.Dispatch()
+	indexes, err := store.QueueIndex("tasks")
+	if err != nil || len(indexes) != 1 {
+		t.Fatalf("source indexes = %#v, err = %v", indexes, err)
+	}
+	if err := b.Nack("tasks", indexes[0].Seq, indexes[0].MsgID, indexes[0].Deliveries, false); err != nil {
+		t.Fatal(err)
+	}
+	if indexes, _ := store.QueueIndex("tasks"); len(indexes) != 0 {
+		t.Fatalf("source still contains %d messages", len(indexes))
+	}
+	if indexes, _ := store.QueueIndex("tasks.failed"); len(indexes) != 1 {
+		t.Fatalf("DLQ contains %d messages; want 1", len(indexes))
+	}
+
+	dlqConsumer := &fakeChannel{}
+	if err := b.AddConsumer(&Consumer{Tag: "inspector", Queue: "tasks.failed", Channel: dlqConsumer, NoAck: true}); err != nil {
+		t.Fatal(err)
+	}
+	b.Dispatch()
+	if len(dlqConsumer.deliver) != 1 {
+		t.Fatalf("DLQ deliveries = %d; want 1", len(dlqConsumer.deliver))
+	}
+	deaths, ok := dlqConsumer.deliver[0].props.Headers["x-death"].([]interface{})
+	if !ok || len(deaths) != 1 {
+		t.Fatalf("x-death = %#v", dlqConsumer.deliver[0].props.Headers["x-death"])
+	}
+	death, ok := deaths[0].(amqp.Table)
+	if !ok || death["queue"] != "tasks" || death["reason"] != "rejected" || death["count"] != int64(1) {
+		t.Fatalf("death entry = %#v", deaths[0])
+	}
+	if _, ok := death["time"].(amqp.Timestamp); !ok {
+		t.Fatalf("death time type = %T", death["time"])
+	}
+}
+
+func TestDeliveryLimitDeadLettersAfterMaximumAttempts(t *testing.T) {
+	b, store := newTestBroker(t)
+	declareDeadLetterTopology(t, b, 2)
+	if err := b.Publish("", "tasks", &amqp.MessageProperties{DeliveryMode: amqp.DeliveryPersistent}, []byte("job")); err != nil {
+		t.Fatal(err)
+	}
+	consumer := &fakeChannel{}
+	if err := b.AddConsumer(&Consumer{Tag: "worker", Queue: "tasks", Channel: consumer}); err != nil {
+		t.Fatal(err)
+	}
+	b.Dispatch()
+	for attempt := 1; attempt <= 2; attempt++ {
+		indexes, err := store.QueueIndex("tasks")
+		if err != nil || len(indexes) != 1 {
+			t.Fatalf("attempt %d indexes = %#v, err = %v", attempt, indexes, err)
+		}
+		if err := b.Nack("tasks", indexes[0].Seq, indexes[0].MsgID, indexes[0].Deliveries, true); err != nil {
+			t.Fatal(err)
+		}
+		b.Dispatch()
+	}
+	if len(consumer.deliver) != 2 {
+		t.Fatalf("deliveries = %d; want 2", len(consumer.deliver))
+	}
+	if indexes, _ := store.QueueIndex("tasks"); len(indexes) != 0 {
+		t.Fatalf("source contains %d messages", len(indexes))
+	}
+	failed, _ := store.QueueIndex("tasks.failed")
+	if len(failed) != 1 {
+		t.Fatalf("DLQ contains %d messages; want 1", len(failed))
+	}
+	message, err := store.LoadMessage(failed[0].MsgID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deaths := amqpHeaders(message.Headers)["x-death"].([]interface{})
+	death := deaths[0].(amqp.Table)
+	if death["reason"] != "delivery_limit" {
+		t.Fatalf("reason = %v", death["reason"])
+	}
+}
+
+func TestDeadLetterRoutingFailureRestoresReadyMessage(t *testing.T) {
+	b, store := newTestBroker(t)
+	if err := b.DeclareExchange("tasks.dlx", amqp.ExchangeDirect, false, true, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	args := amqp.Table{"x-dead-letter-exchange": "tasks.dlx", "x-dead-letter-routing-key": "missing"}
+	if _, err := b.DeclareQueue("tasks", false, true, false, false, args); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Publish("", "tasks", &amqp.MessageProperties{DeliveryMode: amqp.DeliveryPersistent}, []byte("job")); err != nil {
+		t.Fatal(err)
+	}
+	consumer := &fakeChannel{}
+	if err := b.AddConsumer(&Consumer{Tag: "worker", Queue: "tasks", Channel: consumer}); err != nil {
+		t.Fatal(err)
+	}
+	b.Dispatch()
+	indexes, _ := store.QueueIndex("tasks")
+	if err := b.Nack("tasks", indexes[0].Seq, indexes[0].MsgID, indexes[0].Deliveries, false); err != nil {
+		t.Fatal(err)
+	}
+	ready, _, err := b.QueueStats("tasks")
+	if err != nil || ready != 1 {
+		t.Fatalf("ready = %d, err = %v; message was not restored", ready, err)
+	}
+	restored, _ := store.QueueIndex("tasks")
+	if len(restored) != 1 || restored[0].State != storage.IndexReady {
+		t.Fatalf("restored index = %#v", restored)
+	}
+	metrics, _, _, _ := b.MetricsSnapshot()
+	if metrics["tasks"].DeadLetterFailures != 1 {
+		t.Fatalf("dead-letter failures = %d", metrics["tasks"].DeadLetterFailures)
+	}
+}
+
+func TestDeliveryLimitValidation(t *testing.T) {
+	b, _ := newTestBroker(t)
+	for _, limit := range []interface{}{0, 256, "five"} {
+		if _, err := b.DeclareQueue("invalid", false, true, false, false, amqp.Table{"x-delivery-limit": limit}); !errors.Is(err, ErrPreconditionFailed) {
+			t.Fatalf("limit %#v error = %v; want precondition failure", limit, err)
+		}
+	}
+}
+
+func TestDeadLetterHeadersAndDeliveryLimitSurviveRestart(t *testing.T) {
+	dir := t.TempDir()
+	store, err := storage.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureSchema(); err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	b := New(store, log)
+	if err := b.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	declareDeadLetterTopology(t, b, 5)
+	if err := b.Publish("", "tasks", &amqp.MessageProperties{DeliveryMode: amqp.DeliveryPersistent}, []byte("job")); err != nil {
+		t.Fatal(err)
+	}
+	worker := &fakeChannel{}
+	if err := b.AddConsumer(&Consumer{Tag: "worker", Queue: "tasks", Channel: worker}); err != nil {
+		t.Fatal(err)
+	}
+	b.Dispatch()
+	indexes, _ := store.QueueIndex("tasks")
+	if err := b.Nack("tasks", indexes[0].Seq, indexes[0].MsgID, indexes[0].Deliveries, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err = storage.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.EnsureSchema(); err != nil {
+		t.Fatal(err)
+	}
+	recovered := New(store, log)
+	if err := recovered.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	if recovered.queues["tasks"].deliveryLimit != 5 {
+		t.Fatalf("delivery limit = %d", recovered.queues["tasks"].deliveryLimit)
+	}
+	inspector := &fakeChannel{}
+	if err := recovered.AddConsumer(&Consumer{Tag: "inspector", Queue: "tasks.failed", Channel: inspector, NoAck: true}); err != nil {
+		t.Fatal(err)
+	}
+	recovered.Dispatch()
+	deaths := inspector.deliver[0].props.Headers["x-death"].([]interface{})
+	death := deaths[0].(amqp.Table)
+	if _, ok := death["time"].(amqp.Timestamp); !ok {
+		t.Fatalf("recovered time type = %T", death["time"])
+	}
+}
+
+func declareDeadLetterTopology(t *testing.T, b *Broker, limit int32) {
+	t.Helper()
+	if err := b.DeclareExchange("tasks.dlx", amqp.ExchangeDirect, false, true, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.DeclareQueue("tasks.failed", false, true, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.BindQueue("tasks.failed", "tasks.dlx", "failed", nil); err != nil {
+		t.Fatal(err)
+	}
+	args := amqp.Table{"x-dead-letter-exchange": "tasks.dlx", "x-dead-letter-routing-key": "failed", "x-delivery-limit": limit}
+	if _, err := b.DeclareQueue("tasks", false, true, false, false, args); err != nil {
+		t.Fatal(err)
 	}
 }

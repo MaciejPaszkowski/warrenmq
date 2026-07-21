@@ -235,7 +235,8 @@ func (r *Reader) ReadFieldValue() (interface{}, error) {
 	case 'x':
 		return r.ReadLongStr()
 	case 'T':
-		return r.ReadInt64()
+		v, err := r.ReadInt64()
+		return Timestamp(v), err
 	case 'V':
 		return nil, nil
 	case 'F':
@@ -389,6 +390,9 @@ func (w *Writer) WriteFieldValue(v interface{}) {
 	case int64:
 		w.WriteByte('L')
 		w.WriteInt64(t)
+	case Timestamp:
+		w.WriteByte('T')
+		w.WriteInt64(int64(t))
 	case uint64:
 		w.WriteByte('l')
 		w.WriteUint64(t)
@@ -407,6 +411,9 @@ func (w *Writer) WriteFieldValue(v interface{}) {
 	case Table:
 		w.WriteByte('F')
 		w.WriteTable(t)
+	case map[string]interface{}:
+		w.WriteByte('F')
+		w.WriteTable(Table(t))
 	case []interface{}:
 		w.WriteByte('A')
 		w.WriteArray(t)

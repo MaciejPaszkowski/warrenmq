@@ -142,3 +142,60 @@ func TestPurgeDoesNotReuseQueueSequence(t *testing.T) {
 		t.Fatalf("sequence = %d; want 3", third[0].Index.Seq)
 	}
 }
+
+func TestDeadLetterAtomicallyClonesPayloadAndReleasesSourceRef(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.EnsureSchema(); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := store.PublishPersistent(&MessageRecord{Body: []byte("shared")}, []string{"q1", "q2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalID := entries[0].Index.MsgID
+	clone, err := store.LoadMessage(originalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clone.Headers = Table{"x-death": []interface{}{map[string]interface{}{"queue": "q1"}}}
+	targets, err := store.DeadLetter("q1", entries[0].Index.Seq, originalID, clone, []string{"failed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || targets[0].Index.MsgID == originalID {
+		t.Fatalf("targets = %#v", targets)
+	}
+	original, err := store.LoadMessage(originalID)
+	if err != nil || original.RefCount != 1 {
+		t.Fatalf("original refcount = %v, err = %v", original, err)
+	}
+	dead, err := store.LoadMessage(targets[0].Index.MsgID)
+	if err != nil || dead.RefCount != 1 {
+		t.Fatalf("dead-letter clone = %v, err = %v", dead, err)
+	}
+	if source, _ := store.QueueIndex("q1"); len(source) != 0 {
+		t.Fatalf("source indexes = %#v", source)
+	}
+}
+
+func TestSchemaV2UpgradesToV3(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.SetVersion("0.2.0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnsureSchema(); err != nil {
+		t.Fatal(err)
+	}
+	version, err := store.Version()
+	if err != nil || version != "0.3.0" {
+		t.Fatalf("version = %q, err = %v", version, err)
+	}
+}

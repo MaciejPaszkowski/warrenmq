@@ -1,7 +1,9 @@
 package config
 
 import (
+	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -22,6 +24,8 @@ type ServerConfig struct {
 	Vhost        string        `yaml:"vhost"`
 	Username     string        `yaml:"username"`
 	Password     string        `yaml:"password"`
+	UsernameFile string        `yaml:"username_file"`
+	PasswordFile string        `yaml:"password_file"`
 }
 
 type StorageConfig struct {
@@ -35,9 +39,11 @@ type LoggingConfig struct {
 }
 
 type ManagementConfig struct {
-	Addr     string `yaml:"addr"`
-	Username string `yaml:"username"`
-	Password string `yaml:"password"`
+	Addr         string `yaml:"addr"`
+	Username     string `yaml:"username"`
+	Password     string `yaml:"password"`
+	UsernameFile string `yaml:"username_file"`
+	PasswordFile string `yaml:"password_file"`
 }
 
 // Default returns a config filled with sensible defaults.
@@ -78,5 +84,36 @@ func Load(path string) (*Config, error) {
 	if err := yaml.Unmarshal(data, cfg); err != nil {
 		return nil, err
 	}
+	if err := resolveCredentialFiles(cfg); err != nil {
+		return nil, err
+	}
 	return cfg, nil
+}
+
+func resolveCredentialFiles(cfg *Config) error {
+	var err error
+	if cfg.Server.Username, err = credentialValue(cfg.Server.Username, cfg.Server.UsernameFile); err != nil {
+		return fmt.Errorf("server username: %w", err)
+	}
+	if cfg.Server.Password, err = credentialValue(cfg.Server.Password, cfg.Server.PasswordFile); err != nil {
+		return fmt.Errorf("server password: %w", err)
+	}
+	if cfg.Management.Username, err = credentialValue(cfg.Management.Username, cfg.Management.UsernameFile); err != nil {
+		return fmt.Errorf("management username: %w", err)
+	}
+	if cfg.Management.Password, err = credentialValue(cfg.Management.Password, cfg.Management.PasswordFile); err != nil {
+		return fmt.Errorf("management password: %w", err)
+	}
+	return nil
+}
+
+func credentialValue(inline, path string) (string, error) {
+	if path == "" {
+		return inline, nil
+	}
+	value, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(string(value), "\n"), nil
 }

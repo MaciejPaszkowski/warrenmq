@@ -1,0 +1,20 @@
+server:
+  amqp_addr: 0.0.0.0:5672
+  heartbeat: 60s
+  max_frame_size: 131072
+  vhost: /
+  username_file: /run/secrets/broker_username
+  password_file: /run/secrets/broker_password
+
+storage:
+  path: /var/lib/warrenmq/data
+  sync_writes: true
+
+logging:
+  level: info
+  format: json
+
+management:
+  addr: 0.0.0.0:15672
+  username_file: /run/secrets/management_username
+  password_file: /run/secrets/management_password

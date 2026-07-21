@@ -2,6 +2,53 @@
 
 All notable changes to warrenmq are documented in this file.
 
+## [0.3.0] - 2026-07-21
+
+Version 0.3.0 adds production safeguards for a single Flask producer and a
+single synchronous Celery worker.
+
+### Added
+
+- Durable dead-letter routing for reject/NACK and bounded delivery attempts via
+  `x-dead-letter-exchange`, `x-dead-letter-routing-key`, and
+  `x-delivery-limit` (1–255).
+- RabbitMQ-compatible `x-death` arrays with queue, reason, count, and AMQP
+  timestamp fields.
+- Atomic BadgerDB source-to-DLQ transitions using cloned payload references.
+- File-backed AMQP and management credentials with secret-file precedence.
+- Storage-aware `/readyz`, per-queue operational metrics, filesystem metrics,
+  and production Prometheus alerts.
+- Guarded cold backup, verification, and restore scripts with manifests,
+  schema checks, safe-path checks, and SHA-256 verification.
+- A complete idempotent Flask/Celery example and private production Compose
+  topology with Docker secrets and no published AMQP port.
+
+### Changed
+
+- Storage schema version is now 0.3.0; schema 0.2.0 is upgraded in place.
+- Rejected messages are restored to ready state if DLX routing or persistence
+  fails, and the failure is logged and counted.
+- Production guidance now requires stable task IDs, late ACK, prefetch one,
+  concurrency one, persistent JSON messages, and one business transaction for
+  the effect and succeeded status.
+
+### Known limitations
+
+- Single node only; no replication or high availability.
+- Native TLS is not implemented; use a private network, VPN, or trusted proxy.
+- TTL reaping, delayed queues, and strict priority ordering remain out of scope.
+- The 24-hour and 72-hour qualification soaks must be completed in the target
+  environment before `main` is advanced to this release.
+
+### Verification
+
+- `go test ./...`, `go test -race ./...`, `go vet ./...`, and `go build ./...`
+- Pika publish/confirm/consume, reject-to-DLQ, disconnect redelivery, and broker
+  `SIGKILL` recovery with confirmed-ID reconciliation
+- Production Compose boundary and invalid-credential checks
+- Flask/Celery duplicate delivery with one committed business effect
+- Cold backup, checksum verification, and restore drill
+
 ## [0.2.0] - 2026-07-21
 
 Version 0.2.0 focuses on message safety, AMQP delivery semantics, operational

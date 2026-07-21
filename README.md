@@ -19,7 +19,9 @@ persistent, designed for asynchronous task queue workloads (e.g. Celery).
 - Persistent messages via BadgerDB (survive broker restart)
 - `Basic.Publish`, `Consume`, `Ack`, `Nack`, `Reject`, `Qos`, `Recover`
 - Publisher confirms (`Confirm.Select`)
+- Bounded delivery attempts and atomic dead-letter routing with `x-death`
 - JSON management API (port 15672) + Prometheus metrics (`/metrics`)
+- Liveness/readiness endpoints, per-queue metrics, guarded cold backup tooling
 - `mqcli` management CLI
 - Docker + docker-compose deployment; systemd unit
 
@@ -75,6 +77,7 @@ ch.basic_publish(exchange="", routing_key="tasks",
 | Endpoint | Description |
 |----------|-------------|
 | `GET /healthz` | health check |
+| `GET /readyz` | storage and schema readiness check |
 | `GET /api/overview` | broker overview |
 | `GET /api/exchanges` | list exchanges |
 | `GET /api/queues` | list queues |
@@ -111,13 +114,13 @@ logging:
   format: json
 management:
   addr: 127.0.0.1:15672
-  username: guest
-  password: guest
+  username_file: /run/secrets/management_username
+  password_file: /run/secrets/management_password
 ```
 
 ## Performance
 
-Version 0.2.0 with strict synchronous durability, one producer, one consumer,
+Version 0.2.0 baseline with strict synchronous durability, one producer, one consumer,
 10,000 durable 64-byte messages:
 
 - publish: ~4.4k msg/s
@@ -150,7 +153,8 @@ docker/              Dockerfile, compose, systemd
 
 This is a Celery-compatible broker, **not** a 100% RabbitMQ clone.
 Single node only (no clustering/HA). PLAIN authentication is enforced, but TLS
-is not yet implemented.
+is not yet implemented. The production Flask/Celery pattern and isolated Compose
+topology are under [`examples/flask_celery`](examples/flask_celery/README.md).
 
 ## License
 
