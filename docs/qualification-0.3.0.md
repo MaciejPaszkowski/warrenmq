@@ -3,8 +3,8 @@
 ## Candidate
 
 - Qualification date: 2026-07-22
-- Base commit: `4a4848793ae4aa0657252001b57166bc598f876e`
-- Candidate state: uncommitted changes on branch `0.3.0`
+- Base commit: `ef4ab10`
+- Candidate state: committed candidate on branch `0.3.0`
 - Toolchain: Go 1.25.0, darwin/arm64
 - Host: Darwin arm64
 - Durability configuration: `storage.sync_writes: true`
