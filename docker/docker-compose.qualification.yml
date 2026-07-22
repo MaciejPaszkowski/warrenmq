@@ -1,0 +1,51 @@
+services:
+  warrenmq:
+    build:
+      target: qualification
+      args:
+        GO_BUILD_TAGS: qualification
+    environment:
+      WARRENMQ_QUALIFICATION_CHECKPOINT_DIR: /qualification
+    volumes:
+      - qualification-checkpoints:/qualification
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    command: ["-host=0.0.0.0"]
+    depends_on:
+      warrenmq:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:5673:5672"
+      - "127.0.0.1:8474:8474"
+    restart: unless-stopped
+
+  warrenmq-diskfull:
+    profiles: [diskfull]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: qualification
+      args:
+        GO_BUILD_TAGS: qualification
+    ports:
+      - "127.0.0.1:5682:5672"
+      - "127.0.0.1:15682:15672"
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        while true; do
+          /usr/local/bin/warrenmq -config /etc/warrenmq/mqserver.yaml &
+          broker_pid=$$!;
+          echo $$broker_pid > /tmp/broker.pid;
+          wait $$broker_pid;
+          touch /tmp/broker-exited;
+          while [ -f /tmp/hold-restart ]; do sleep 1; done;
+          sleep 1;
+        done
+    tmpfs:
+      - /var/lib/warrenmq/data:rw,size=32m,mode=0750,uid=65532,gid=65532
+    restart: "no"
+
+volumes:
+  qualification-checkpoints:

@@ -1,0 +1,21 @@
+server:
+  amqp_addr: 127.0.0.1:5672
+  heartbeat: 10s
+  max_frame_size: 131072
+  max_message_size: 16777216
+  vhost: /
+  username: guest
+  password: guest
+
+storage:
+  path: /tmp/warrenmq-ci-data
+  sync_writes: true
+
+logging:
+  level: info
+  format: json
+
+management:
+  addr: 127.0.0.1:15672
+  username: guest
+  password: guest

@@ -18,14 +18,15 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	AMQPAddr     string        `yaml:"amqp_addr"`
-	Heartbeat    time.Duration `yaml:"heartbeat"`
-	MaxFrameSize uint32        `yaml:"max_frame_size"`
-	Vhost        string        `yaml:"vhost"`
-	Username     string        `yaml:"username"`
-	Password     string        `yaml:"password"`
-	UsernameFile string        `yaml:"username_file"`
-	PasswordFile string        `yaml:"password_file"`
+	AMQPAddr       string        `yaml:"amqp_addr"`
+	Heartbeat      time.Duration `yaml:"heartbeat"`
+	MaxFrameSize   uint32        `yaml:"max_frame_size"`
+	MaxMessageSize uint32        `yaml:"max_message_size"`
+	Vhost          string        `yaml:"vhost"`
+	Username       string        `yaml:"username"`
+	Password       string        `yaml:"password"`
+	UsernameFile   string        `yaml:"username_file"`
+	PasswordFile   string        `yaml:"password_file"`
 }
 
 type StorageConfig struct {
@@ -50,12 +51,13 @@ type ManagementConfig struct {
 func Default() *Config {
 	return &Config{
 		Server: ServerConfig{
-			AMQPAddr:     "127.0.0.1:5672",
-			Heartbeat:    60 * time.Second,
-			MaxFrameSize: 131072,
-			Vhost:        "/",
-			Username:     "guest",
-			Password:     "guest",
+			AMQPAddr:       "127.0.0.1:5672",
+			Heartbeat:      60 * time.Second,
+			MaxFrameSize:   131072,
+			MaxMessageSize: 16777216, // 16MB default limit
+			Vhost:          "/",
+			Username:       "guest",
+			Password:       "guest",
 		},
 		Storage: StorageConfig{
 			Path: "./data", SyncWrites: true,

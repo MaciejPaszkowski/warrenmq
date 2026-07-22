@@ -264,7 +264,7 @@ warrenmq implements the subset of AMQP 0.9.1 required by Celery/kombu/pika:
 
 - **Connection**: Start, StartOk, Tune, TuneOk, Open, OpenOk, Close, CloseOk
 - **Channel**: Open, OpenOk, Close, CloseOk
-- **Exchange**: Declare, DeclareOk, Delete, DeleteOk, Bind, BindOk, Unbind, UnbindOk
+- **Exchange**: Declare, DeclareOk, Delete, DeleteOk (`Bind` and `Unbind` return `NOT_IMPLEMENTED`)
 - **Queue**: Declare, DeclareOk, Bind, BindOk, Unbind, UnbindOk, Purge, PurgeOk, Delete, DeleteOk
 - **Basic**: Qos, QosOk, Consume, ConsumeOk, Cancel, CancelOk, Publish, Deliver, Get, GetOk, GetEmpty, Ack, Nack, Reject, Recover, Return
 - **Confirm**: Select, SelectOk
@@ -355,6 +355,9 @@ scrape_configs:
     static_configs:
       - targets: ['warrenmq-host:15672']
     metrics_path: /metrics
+    basic_auth:
+      username: prometheus
+      password_file: /run/secrets/warrenmq_metrics_password
 ```
 
 Alert rules are provided in [`monitoring/alerts.yaml`](../monitoring/alerts.yaml).
@@ -363,8 +366,10 @@ The readiness alert expects a Prometheus blackbox job named
 
 ### Health check
 
-`GET /healthz` is liveness only. `GET /readyz` returns 200 only after storage
-schema 0.3.0 can be read and the configured data path is available. Use them as
+`GET /healthz` is liveness only. `GET /readyz` returns 200 only after schema
+version 4 is validated, durable state is recovered, a storage write/read/delete
+probe succeeds, and the AMQP listener is accepting connections. Shutdown and a
+failed storage probe immediately remove readiness. Use the endpoints as
 separate liveness and readiness probes.
 
 ### Logs
@@ -377,36 +382,55 @@ AMQP frames and method dispatch.
 
 ## Backup & restore
 
-The entire broker state lives in `storage.path` (a BadgerDB directory).
+A complete deployment has two state components: the broker BadgerDB directory
+and the Flask/Celery `tasks.db` SQLite database. Back up and restore them as one
+system bundle.
 
 ### Cold backup
 
-Stop publication, drain or record expected task IDs, then stop the broker
-cleanly. The guarded backup produces a gzip archive with the BadgerDB files,
-broker and schema versions, UTC timestamp, manifest, and per-file SHA-256:
+Stop ingress, outbox, and the worker before stopping the broker. The guarded
+backup acquires the BadgerDB lock and an exclusive SQLite transaction, creates
+the SQLite component through the backup API, and records both schema versions,
+table counts, a UTC timestamp, and per-file SHA-256 checksums:
 
 ```bash
+systemctl stop flask-app celery-outbox celery-worker
 systemctl stop warrenmq
-scripts/backup.sh /var/lib/warrenmq/data /srv/backups/warrenmq-$(date +%F).tar.gz
-scripts/verify_backup.sh /srv/backups/warrenmq-$(date +%F).tar.gz
+scripts/backup.sh /var/lib/warrenmq/data /var/lib/flask-celery/state/tasks.db \
+  /srv/backups/warrenmq-system-$(date +%F).tar.gz
+scripts/verify_backup.sh /srv/backups/warrenmq-system-$(date +%F).tar.gz
 systemctl start warrenmq
+systemctl start celery-worker celery-outbox flask-app
 ```
 
-Never copy the live data directory. Store backups encrypted off-host and apply
-a documented retention policy.
+For the production Compose example, the same stop/start ordering and automatic
+verification are implemented by:
+
+```bash
+scripts/compose_bundle_backup.sh /srv/backups/warrenmq-system-$(date +%F).tar.gz
+```
+
+The scripts wrap `mqtool bundle-backup`, `mqtool bundle-verify`, and
+`mqtool bundle-restore`. The original broker-only `backup`, `verify`, and
+`restore` commands remain available for compatibility. Never copy either live
+data component. Store backups encrypted off-host and apply a documented
+retention policy.
 
 ### Restore
 
 ```bash
 systemctl stop warrenmq
 install -d -o warrenmq -g warrenmq /var/lib/warrenmq/restore-target
-scripts/restore.sh /srv/backups/warrenmq-2026-07-21.tar.gz /var/lib/warrenmq/restore-target
-# Point storage.path at restore-target, start, and run application integrity checks.
+install -d -o flask -g flask /var/lib/flask-celery/restore-target
+scripts/restore.sh /srv/backups/warrenmq-system-2026-07-21.tar.gz \
+  /var/lib/warrenmq/restore-target /var/lib/flask-celery/restore-target
+# Point storage.path and DATABASE_PATH at the restored components, then start.
 ```
 
-Restore refuses incompatible schemas, invalid checksums, unsafe archive paths,
-symlink targets, relative/ambiguous paths, and non-empty targets. On startup the
-broker replays durable topology and requeues in-flight messages.
+Restore verifies both components in staging before changing either target. It
+refuses incompatible schemas, invalid checksums, unsafe archive paths, symlink
+targets, relative paths, and non-empty targets. On startup the broker replays
+durable topology and requeues in-flight messages.
 
 ### Disaster-recovery notes
 
@@ -425,9 +449,10 @@ versions check this on startup.
 Upgrade procedure:
 
 ```bash
-# 1. back up
+# 1. create and verify a cold backup
 systemctl stop warrenmq
-tar czf warrenmq-pre-upgrade.tar.gz -C /var/lib/warrenmq data
+mqtool backup -data /var/lib/warrenmq/data -output /srv/backups/warrenmq-pre-upgrade.tar.gz
+mqtool verify -archive /srv/backups/warrenmq-pre-upgrade.tar.gz
 
 # 2. replace binary
 sudo install warrenmq /usr/local/bin/warrenmq
@@ -546,10 +571,12 @@ All durable exchanges, queues, bindings and messages are lost.
   or a VPN until TLS lands.
 - **PLAIN auth only** — credentials are validated, but sent over plaintext
   unless the connection is protected by a trusted tunnel or proxy.
-- **`x-message-ttl` / `x-expires`** queue arguments are parsed but a
-  background reaper is not yet implemented; messages are not actively
-  expired by the broker.
-- **Priority queues** — the `x-max-priority` argument is parsed, but
-  deliveries are FIFO, not priority-ordered.
+- **TTL and expiry are not implemented** — queue `x-message-ttl` and
+  `x-expires`, and per-message `expiration`, are rejected instead of silently
+  behaving as FIFO messages.
+- **Priority queues are not implemented** — `x-max-priority` and non-zero
+  message priority are rejected instead of silently ignoring priority.
+- **Exchange-to-exchange bindings are not implemented** — `Exchange.Bind`
+  and `Exchange.Unbind` return `NOT_IMPLEMENTED`.
 
 For the full, current list see `AGENTS.md` → “Known limitations”.

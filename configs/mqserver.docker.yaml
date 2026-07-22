@@ -2,6 +2,7 @@ server:
   amqp_addr: 0.0.0.0:5672
   heartbeat: 60s
   max_frame_size: 131072
+  max_message_size: 262144
   vhost: /
   username: guest
   password: guest

@@ -118,7 +118,9 @@ asyncio.run(main())
 
 ## Celery
 
-warrenmq is wire-compatible with Celery's AMQP transport.
+warrenmq supports Celery's AMQP transport for the documented single-worker
+profile. Default pidbox and RPC-result queues use TTL extensions that version
+0.3.0 rejects.
 
 Install: `pip install celery`.
 
@@ -129,8 +131,8 @@ Install: `pip install celery`.
 ```python
 from celery import Celery
 
-app = Celery("myapp", broker="amqp://guest:guest@localhost:5672/%2F",
-            backend="rpc://")
+app = Celery("myapp", broker="amqp://guest:guest@localhost:5672/%2F")
+app.conf.worker_enable_remote_control = False
 
 @app.task
 def add(x, y):
@@ -140,29 +142,28 @@ def add(x, y):
 ### Start a worker
 
 ```bash
-celery -A myapp worker --loglevel=info --concurrency=4
+celery -A myapp worker --loglevel=info --concurrency=1 --without-mingle --without-gossip
 ```
 
 Run from the directory where `myapp.py` lives, or set `PYTHONPATH`:
 
 ```bash
-PYTHONPATH=. celery -A myapp worker --loglevel=info
+PYTHONPATH=. celery -A myapp worker --loglevel=info --without-mingle --without-gossip
 ```
 
 ### Send a task and read the result
 
 ```python
 from myapp import add
-result = add.delay(2, 3)
-print(result.get(timeout=10))   # -> 5
+add.delay(2, 3)
 ```
 
 ### Notes
 
 - The Celery worker declares a `celery` exchange (direct) and a `celery`
   queue, bound with routing key `celery`.
-- The `rpc://` result backend uses a temporary exclusive reply queue per
-  client; warrenmq supports this.
+- Store results in the application database or an external result backend.
+  The Celery `rpc://` backend relies on queue expiry and is not supported.
 - For `--concurrency>1` use the prefork pool (`-P prefork`, the default);
   on macOS development machines `-P solo` is often easiest for debugging.
 
@@ -176,9 +177,13 @@ and bounded by `x-delivery-limit`.
 ```python
 app.conf.update(
     worker_concurrency=1,
+    worker_enable_remote_control=False,
     worker_prefetch_multiplier=1,
     task_acks_late=True,
+    task_acks_on_failure_or_timeout=False,
     task_reject_on_worker_lost=True,
+    task_soft_time_limit=270,
+    task_time_limit=300,
     task_default_delivery_mode="persistent",
     task_serializer="json",
     accept_content=["json"],
@@ -186,10 +191,17 @@ app.conf.update(
 )
 ```
 
+Start this profile with `--without-mingle --without-gossip`. Celery's default
+pidbox reply queues use `x-message-ttl`, which warrenmq 0.3.0 intentionally
+rejects. These cluster coordination features are unnecessary with one worker.
+
 Every task must carry a stable task ID. Store it under a unique database key
 and commit the business effect and `succeeded` execution status in the same
 transaction. A redelivery after the commit but before ACK must return the stored
-result without repeating the effect. See the complete
+result without repeating the effect. An HTTP producer should first commit the
+submission to a transactional outbox, return `202`, and let a separate process
+publish it with confirms. This prevents a successful broker publish followed by
+an HTTP or application crash from making the submission untraceable. See the complete
 [`examples/flask_celery`](../examples/flask_celery/README.md) implementation.
 
 ---

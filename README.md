@@ -7,6 +7,7 @@ persistent, designed for asynchronous task queue workloads (e.g. Celery).
 
 - [Operations guide](docs/operations.md) — install, configure, run, monitor, back up, troubleshoot
 - [Client guide](docs/clients.md) — publish & consume from pika / aio-pika / Celery
+- [RabbitMQ compatibility](docs/rabbitmq-compatibility.md) — supported contract and explicit differences
 - [Load test](loadtest/README.md) — benchmark harness · [results](loadtest/RESULTS.md)
 - [Changelog](CHANGELOG.md) — release history and upgrade-relevant changes
 
@@ -34,6 +35,7 @@ Requires Go 1.25+ (module declares `go 1.25`).
 ```bash
 go build -o mqserver ./cmd/mqserver
 go build -o mqcli   ./cmd/mqcli
+go build -o mqtool  ./cmd/mqtool
 ```
 
 ### Run
@@ -53,13 +55,18 @@ docker compose -f docker/docker-compose.yml up --build
 ```python
 # Celery
 app = Celery("tasks", broker="amqp://guest:guest@localhost:5672/%2F")
+app.conf.worker_enable_remote_control = False
 
 @app.task
 def add(x, y):
     return x + y
 
-add.delay(2, 3).get(timeout=10)  # -> 5
+add.delay(2, 3)
 ```
+
+Run the single worker with `--without-mingle --without-gossip` and store task
+status in the application database; the `rpc://` backend requires unsupported
+queue expiry. See the production outbox example below.
 
 ```python
 # pika

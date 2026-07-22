@@ -18,19 +18,32 @@ single synchronous Celery worker.
 - File-backed AMQP and management credentials with secret-file precedence.
 - Storage-aware `/readyz`, per-queue operational metrics, filesystem metrics,
   and production Prometheus alerts.
-- Guarded cold backup, verification, and restore scripts with manifests,
-  schema checks, safe-path checks, and SHA-256 verification.
+- Guarded `mqtool` cold backup, verification, and atomic restore with manifests,
+  schema and invariant checks, safe archive extraction, and SHA-256 verification.
+- System bundle backup, verification, and two-component restore for BadgerDB
+  and a SQLite backup-API snapshot, including schema versions and table counts.
 - A complete idempotent Flask/Celery example and private production Compose
   topology with Docker secrets and no published AMQP port.
+- A transactional application outbox, durable task status endpoint, final
+  failure recording, five-minute execution timeout, and DLQ reconciliation.
+- Bounded ready queues with `x-max-length` and
+  `x-overflow=reject-publish`, including concurrent publisher protection.
 
 ### Changed
 
-- Storage schema version is now 0.3.0; schema 0.2.0 is upgraded in place.
+- Storage schema version is now 4 and is independent of product version 0.3.0;
+  legacy 0.1.0, 0.2.0, and 0.3.0 schemas are upgraded in place.
+- Unsupported TTL, queue expiry, message priority, priority queues, and
+  exchange-to-exchange bindings now fail closed.
 - Rejected messages are restored to ready state if DLX routing or persistence
   fails, and the failure is logged and counted.
 - Production guidance now requires stable task IDs, late ACK, prefetch one,
   concurrency one, persistent JSON messages, and one business transaction for
   the effect and succeeded status.
+- Unsupported queue and exchange extensions, including auto-delete exchanges,
+  now fail closed instead of being silently accepted.
+- The supported one-worker Celery profile disables remote control, mingle,
+  gossip, and the TTL-dependent `rpc://` result backend.
 
 ### Known limitations
 

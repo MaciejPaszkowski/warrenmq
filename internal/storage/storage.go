@@ -2,16 +2,23 @@
 package storage
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
 	"github.com/dgraph-io/badger/v4/options"
+	"github.com/maciej/warrenmq/internal/amqp"
+	"github.com/maciej/warrenmq/internal/qualification"
+	versionpkg "github.com/maciej/warrenmq/internal/version"
 )
 
 // Prefixes for keys stored in BadgerDB.
@@ -24,7 +31,10 @@ const (
 	prefixSeq        = "s:"
 	prefixMessageSeq = "s:message"
 	prefixVersion    = "v:version"
+	prefixHealth     = "h:probe:"
 )
+
+var healthProbeSequence atomic.Uint64
 
 // ExchangeRecord stores durable exchange metadata.
 type ExchangeRecord struct {
@@ -79,6 +89,53 @@ type MessageRecord struct {
 // Table is a JSON-friendly alias for an AMQP field table.
 type Table map[string]interface{}
 
+// MarshalJSON persists AMQP tables as a deterministic binary payload so
+// numeric widths, byte arrays, timestamps, arrays, and nested tables survive
+// a restart without JSON coercion.
+func (t Table) MarshalJSON() ([]byte, error) {
+	if t == nil {
+		return []byte("null"), nil
+	}
+	encoded, err := amqp.EncodeTableStrict(amqp.Table(t))
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(struct {
+		AMQPTable string `json:"amqp_table"`
+	}{AMQPTable: base64.StdEncoding.EncodeToString(encoded)})
+}
+
+// UnmarshalJSON accepts the lossless representation and legacy JSON objects.
+// Legacy numeric type information was already lost and is preserved at the
+// best fidelity available in the old record.
+func (t *Table) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(data, []byte("null")) {
+		*t = nil
+		return nil
+	}
+	var wrapped struct {
+		AMQPTable string `json:"amqp_table"`
+	}
+	if err := json.Unmarshal(data, &wrapped); err == nil && wrapped.AMQPTable != "" {
+		encoded, err := base64.StdEncoding.DecodeString(wrapped.AMQPTable)
+		if err != nil {
+			return fmt.Errorf("decode AMQP table: %w", err)
+		}
+		decoded, err := amqp.NewReader(encoded).ReadTable()
+		if err != nil {
+			return fmt.Errorf("decode AMQP table: %w", err)
+		}
+		*t = Table(decoded)
+		return nil
+	}
+	var legacy map[string]interface{}
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return err
+	}
+	*t = Table(legacy)
+	return nil
+}
+
 // IndexState enumerates the lifecycle states of a queued message.
 type IndexState uint8
 
@@ -93,7 +150,7 @@ type IndexRecord struct {
 	MsgID      uint64
 	State      IndexState
 	Seq        uint64
-	Deliveries uint8
+	Deliveries uint32
 	EnqueuedAt int64
 }
 
@@ -117,10 +174,11 @@ var ErrNotFound = errors.New("storage: not found")
 
 // Store wraps a BadgerDB instance with high-level broker operations.
 type Store struct {
-	db    *badger.DB
-	path  string
-	mu    sync.Mutex
-	stopc chan struct{}
+	db         *badger.DB
+	path       string
+	mu         sync.Mutex
+	stopc      chan struct{}
+	Failpoints *FailpointController
 }
 
 // Open creates or opens a BadgerDB store at path.
@@ -138,9 +196,42 @@ func Open(path string, syncWrites ...bool) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open badger: %w", err)
 	}
-	s := &Store{db: db, path: path, stopc: make(chan struct{})}
+	s := &Store{
+		db:         db,
+		path:       path,
+		stopc:      make(chan struct{}),
+		Failpoints: NewFailpointController(),
+	}
 	go s.gcLoop()
 	return s, nil
+}
+
+// OpenReadOnly opens an existing BadgerDB without allowing mutations. Badger's
+// lock remains held until Close, which makes it suitable for cold backup and
+// offline verification while preventing a broker process from opening the
+// same database for writes.
+func OpenReadOnly(path string) (*Store, error) {
+	opts := badger.DefaultOptions(path).
+		WithLogger(nil).
+		WithCompression(options.None).
+		WithReadOnly(true)
+	db, err := badger.Open(opts)
+	if err != nil {
+		return nil, fmt.Errorf("open badger read-only: %w", err)
+	}
+	return &Store{
+		db:         db,
+		path:       path,
+		stopc:      make(chan struct{}),
+		Failpoints: NewFailpointController(),
+	}, nil
+}
+
+func (s *Store) checkFailpoint(fp Failpoint) error {
+	if s == nil || s.Failpoints == nil {
+		return nil
+	}
+	return s.Failpoints.Check(fp)
 }
 
 // EnsureSchema initializes or migrates the on-disk schema.
@@ -151,84 +242,201 @@ func (s *Store) EnsureSchema() error {
 	}
 	switch version {
 	case "":
-		return s.SetVersion("0.3.0")
-	case "0.3.0":
+		return s.SetVersion(versionpkg.Schema)
+	case versionpkg.Schema:
 		return nil
-	case "0.2.0":
-		return s.SetVersion("0.3.0")
-	case "0.1.0":
-		return s.migrateV1ToV2()
+	case "0.3.0", "0.2.0", "0.1.0":
+		return s.migrateLegacyToCurrent()
 	default:
 		return fmt.Errorf("unsupported storage schema %q", version)
 	}
 }
 
-func (s *Store) migrateV1ToV2() error {
-	refs := make(map[uint64]uint32)
-	var maxID uint64
-	err := s.db.View(func(txn *badger.Txn) error {
+func (s *Store) migrateLegacyToCurrent() error {
+	type indexSnapshot struct {
+		key   []byte
+		queue string
+		rec   *IndexRecord
+	}
+	type bindingSnapshot struct {
+		key []byte
+		rec BindingRecord
+	}
+
+	queues := make(map[string]QueueRecord)
+	exchanges := make(map[string]ExchangeRecord)
+	messages := make(map[uint64]MessageRecord)
+	var indexes []indexSnapshot
+	var bindings []bindingSnapshot
+
+	if err := s.db.View(func(txn *badger.Txn) error {
 		it := txn.NewIterator(badger.DefaultIteratorOptions)
 		defer it.Close()
-		prefix := []byte(prefixIndex)
-		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
-			var rec *IndexRecord
-			if err := it.Item().Value(func(value []byte) error {
-				rec = decodeIndex(value)
-				return nil
-			}); err != nil {
-				return err
-			}
-			if _, err := txn.Get(messageKey(rec.MsgID)); err != nil {
-				return fmt.Errorf("index references missing message %d: %w", rec.MsgID, err)
-			}
-			refs[rec.MsgID]++
-			if rec.MsgID > maxID {
-				maxID = rec.MsgID
-			}
-		}
-		messageIterator := txn.NewIterator(badger.DefaultIteratorOptions)
-		defer messageIterator.Close()
-		prefix = []byte(prefixMessage)
-		for messageIterator.Seek(prefix); messageIterator.ValidForPrefix(prefix); messageIterator.Next() {
-			var message MessageRecord
-			if err := messageIterator.Item().Value(func(value []byte) error { return json.Unmarshal(value, &message) }); err != nil {
-				return err
-			}
-			if message.ID > maxID {
-				maxID = message.ID
+		for it.Rewind(); it.Valid(); it.Next() {
+			key := it.Item().KeyCopy(nil)
+			switch {
+			case bytes.HasPrefix(key, []byte(prefixQueue)):
+				var record QueueRecord
+				if err := it.Item().Value(func(value []byte) error { return json.Unmarshal(value, &record) }); err != nil {
+					return err
+				}
+				queues[record.Name] = record
+			case bytes.HasPrefix(key, []byte(prefixExchange)):
+				var record ExchangeRecord
+				if err := it.Item().Value(func(value []byte) error { return json.Unmarshal(value, &record) }); err != nil {
+					return err
+				}
+				exchanges[record.Name] = record
+			case bytes.HasPrefix(key, []byte(prefixBinding)):
+				var record BindingRecord
+				if err := it.Item().Value(func(value []byte) error { return json.Unmarshal(value, &record) }); err != nil {
+					return err
+				}
+				bindings = append(bindings, bindingSnapshot{key: key, rec: record})
+			case bytes.HasPrefix(key, []byte(prefixMessage)):
+				var record MessageRecord
+				if err := it.Item().Value(func(value []byte) error { return json.Unmarshal(value, &record) }); err != nil {
+					return err
+				}
+				if record.ID == 0 && len(key) == len(prefixMessage)+8 {
+					record.ID = binary.BigEndian.Uint64(key[len(prefixMessage):])
+				}
+				messages[record.ID] = record
+			case bytes.HasPrefix(key, []byte(prefixIndex)):
+				queue, ok := queueNameFromIndexKey(key)
+				if !ok {
+					return fmt.Errorf("invalid index key %q", key)
+				}
+				var record *IndexRecord
+				if err := it.Item().Value(func(value []byte) error {
+					record = decodeIndex(value)
+					return nil
+				}); err != nil {
+					return err
+				}
+				indexes = append(indexes, indexSnapshot{key: key, queue: queue, rec: record})
 			}
 		}
 		return nil
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
+
+	refs := make(map[uint64]uint32)
+	mutations := make([]migrationMutation, 0, len(queues)+len(exchanges)+len(bindings)+len(messages)+len(indexes))
+	for _, snapshot := range indexes {
+		queue, queueOK := queues[snapshot.queue]
+		_, messageOK := messages[snapshot.rec.MsgID]
+		if !queueOK || !queue.Durable || !messageOK {
+			mutations = append(mutations, migrationMutation{key: snapshot.key, delete: true})
+			continue
+		}
+		refs[snapshot.rec.MsgID]++
+		mutations = append(mutations, migrationMutation{key: snapshot.key, value: encodeIndex(snapshot.rec)})
+	}
+	for _, snapshot := range bindings {
+		queue, queueOK := queues[snapshot.rec.Queue]
+		exchange, exchangeOK := exchanges[snapshot.rec.Exchange]
+		if snapshot.rec.Exchange == "" || !queueOK || !exchangeOK || !queue.Durable || !exchange.Durable {
+			mutations = append(mutations, migrationMutation{key: snapshot.key, delete: true})
+			continue
+		}
+		encoded, err := json.Marshal(&snapshot.rec)
+		if err != nil {
+			return err
+		}
+		newKey, err := bindingKey(snapshot.rec.Exchange, snapshot.rec.Queue, snapshot.rec.RoutingKey, snapshot.rec.Arguments)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(snapshot.key, newKey) {
+			mutations = append(mutations, migrationMutation{key: snapshot.key, delete: true})
+		}
+		mutations = append(mutations, migrationMutation{key: newKey, value: encoded})
+	}
+	var maxID uint64
+	for id, record := range messages {
+		if id > maxID {
+			maxID = id
+		}
+		if refs[id] == 0 {
+			mutations = append(mutations, migrationMutation{key: messageKey(id), delete: true})
+			continue
+		}
+		record.RefCount = refs[id]
+		encoded, err := json.Marshal(&record)
+		if err != nil {
+			return err
+		}
+		mutations = append(mutations, migrationMutation{key: messageKey(id), value: encoded})
+	}
+	for _, record := range queues {
+		encoded, err := json.Marshal(&record)
+		if err != nil {
+			return err
+		}
+		mutations = append(mutations, migrationMutation{key: queueKey(record.Name), value: encoded})
+	}
+	for _, record := range exchanges {
+		encoded, err := json.Marshal(&record)
+		if err != nil {
+			return err
+		}
+		mutations = append(mutations, migrationMutation{key: exchangeKey(record.Name), value: encoded})
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.applyMigrationMutations(mutations); err != nil {
+		return err
+	}
 	return s.db.Update(func(txn *badger.Txn) error {
-		for id, refCount := range refs {
-			item, err := txn.Get(messageKey(id))
-			if err != nil {
-				return err
-			}
-			var message MessageRecord
-			if err := item.Value(func(value []byte) error { return json.Unmarshal(value, &message) }); err != nil {
-				return err
-			}
-			message.RefCount = refCount
-			encoded, err := json.Marshal(&message)
-			if err != nil {
-				return err
-			}
-			if err := txn.Set(messageKey(id), encoded); err != nil {
-				return err
-			}
-		}
 		if err := setUint64(txn, []byte(prefixMessageSeq), maxID); err != nil {
 			return err
 		}
-		return txn.Set([]byte(prefixVersion), []byte("0.3.0"))
+		return txn.Set([]byte(prefixVersion), []byte(versionpkg.Schema))
 	})
+}
+
+type migrationMutation struct {
+	key    []byte
+	value  []byte
+	delete bool
+}
+
+func (s *Store) applyMigrationMutations(mutations []migrationMutation) error {
+	const batchSize = 500
+	for start := 0; start < len(mutations); start += batchSize {
+		end := min(start+batchSize, len(mutations))
+		if err := s.db.Update(func(txn *badger.Txn) error {
+			for _, mutation := range mutations[start:end] {
+				if mutation.delete {
+					if err := txn.Delete(mutation.key); err != nil {
+						return err
+					}
+					continue
+				}
+				if err := txn.Set(mutation.key, mutation.value); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func queueNameFromIndexKey(key []byte) (string, bool) {
+	if !bytes.HasPrefix(key, []byte(prefixIndex)) {
+		return "", false
+	}
+	rest := key[len(prefixIndex):]
+	if len(rest) < 9 || rest[len(rest)-9] != ':' {
+		return "", false
+	}
+	return string(rest[:len(rest)-9]), true
 }
 
 // Close flushes pending writes and closes the database.
@@ -282,6 +490,40 @@ func (s *Store) Version() (string, error) {
 // Path returns the configured BadgerDB directory.
 func (s *Store) Path() string { return s.path }
 
+// HealthProbe verifies that storage can commit, read, and delete data. The
+// probe uses a unique reserved key and always attempts cleanup.
+func (s *Store) HealthProbe() error {
+	sequence := healthProbeSequence.Add(1)
+	key := []byte(fmt.Sprintf("%s%d:%d", prefixHealth, time.Now().UnixNano(), sequence))
+	value := []byte("ok")
+	if err := s.db.Update(func(txn *badger.Txn) error {
+		return txn.Set(key, value)
+	}); err != nil {
+		return fmt.Errorf("storage probe write: %w", err)
+	}
+	defer func() {
+		_ = s.db.Update(func(txn *badger.Txn) error { return txn.Delete(key) })
+	}()
+	if err := s.db.View(func(txn *badger.Txn) error {
+		item, err := txn.Get(key)
+		if err != nil {
+			return err
+		}
+		return item.Value(func(stored []byte) error {
+			if !bytes.Equal(stored, value) {
+				return errors.New("storage probe value mismatch")
+			}
+			return nil
+		})
+	}); err != nil {
+		return fmt.Errorf("storage probe read: %w", err)
+	}
+	if err := s.db.Update(func(txn *badger.Txn) error { return txn.Delete(key) }); err != nil {
+		return fmt.Errorf("storage probe cleanup: %w", err)
+	}
+	return nil
+}
+
 // Size returns the current LSM and value-log sizes in bytes.
 func (s *Store) Size() int64 {
 	lsm, vlog := s.db.Size()
@@ -292,6 +534,9 @@ func (s *Store) Size() int64 {
 
 // SaveExchange persists an exchange record.
 func (s *Store) SaveExchange(e *ExchangeRecord) error {
+	if err := s.checkFailpoint(FailpointSaveExchange); err != nil {
+		return err
+	}
 	if !e.Durable {
 		return nil
 	}
@@ -300,14 +545,40 @@ func (s *Store) SaveExchange(e *ExchangeRecord) error {
 		return err
 	}
 	return s.db.Update(func(txn *badger.Txn) error {
+		if err := s.checkFailpoint(FailpointTxCommit); err != nil {
+			return err
+		}
 		return txn.Set(exchangeKey(e.Name), b)
 	})
 }
 
 // DeleteExchange removes an exchange record.
 func (s *Store) DeleteExchange(name string) error {
+	if err := s.checkFailpoint(FailpointDeleteExchange); err != nil {
+		return err
+	}
 	return s.db.Update(func(txn *badger.Txn) error {
-		txn.Delete(exchangeKey(name))
+		if err := txn.Delete(exchangeKey(name)); err != nil {
+			return err
+		}
+		it := txn.NewIterator(badger.DefaultIteratorOptions)
+		defer it.Close()
+		prefix := []byte(prefixBinding)
+		var keys [][]byte
+		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+			var binding BindingRecord
+			if err := it.Item().Value(func(value []byte) error { return json.Unmarshal(value, &binding) }); err != nil {
+				return err
+			}
+			if binding.Exchange == name {
+				keys = append(keys, it.Item().KeyCopy(nil))
+			}
+		}
+		for _, key := range keys {
+			if err := txn.Delete(key); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 }
@@ -342,6 +613,9 @@ func (s *Store) LoadExchanges() ([]*ExchangeRecord, error) {
 
 // SaveQueue persists a queue record.
 func (s *Store) SaveQueue(q *QueueRecord) error {
+	if err := s.checkFailpoint(FailpointSaveQueue); err != nil {
+		return err
+	}
 	if !q.Durable {
 		return nil
 	}
@@ -350,28 +624,72 @@ func (s *Store) SaveQueue(q *QueueRecord) error {
 		return err
 	}
 	return s.db.Update(func(txn *badger.Txn) error {
+		if err := s.checkFailpoint(FailpointTxCommit); err != nil {
+			return err
+		}
 		return txn.Set(queueKey(q.Name), b)
 	})
 }
 
-// DeleteQueue removes a queue record along with its index entries.
+// DeleteQueue removes a queue record along with its bindings, sequence counter, and index entries.
 func (s *Store) DeleteQueue(name string) error {
+	if err := s.checkFailpoint(FailpointDeleteQueue); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	return s.db.Update(func(txn *badger.Txn) error {
-		txn.Delete(queueKey(name))
-		txn.Delete(seqKey(name))
-		prefix := indexPrefix(name)
+		if err := s.checkFailpoint(FailpointTxCommit); err != nil {
+			return err
+		}
+		// 1. Delete queue definition & sequence counter
+		if err := txn.Delete(queueKey(name)); err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
+			return err
+		}
+		if err := txn.Delete(seqKey(name)); err != nil && !errors.Is(err, badger.ErrKeyNotFound) {
+			return err
+		}
+
+		// 2. Delete all bindings targeting this queue
 		it := txn.NewIterator(badger.DefaultIteratorOptions)
 		defer it.Close()
+
+		bPrefix := []byte(prefixBinding)
+		var bindingsToDelete [][]byte
+		for it.Seek(bPrefix); it.ValidForPrefix(bPrefix); it.Next() {
+			key := string(it.Item().Key()[len(prefixBinding):])
+			parts := strings.Split(key, "\x00")
+			if len(parts) >= 2 && parts[1] == name {
+				bindingsToDelete = append(bindingsToDelete, it.Item().KeyCopy(nil))
+			}
+		}
+		for _, bKey := range bindingsToDelete {
+			if err := txn.Delete(bKey); err != nil {
+				return err
+			}
+		}
+
+		// 3. Delete queue index entries and release message refcounts
+		prefix := indexPrefix(name)
+		var indexesToDelete [][]byte
+		var msgIDs []uint64
 		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
 			item := it.Item()
 			var rec *IndexRecord
 			if err := item.Value(func(value []byte) error { rec = decodeIndex(value); return nil }); err != nil {
 				return err
 			}
-			if err := txn.Delete(item.KeyCopy(nil)); err != nil {
+			indexesToDelete = append(indexesToDelete, item.KeyCopy(nil))
+			msgIDs = append(msgIDs, rec.MsgID)
+		}
+		for _, iKey := range indexesToDelete {
+			if err := txn.Delete(iKey); err != nil {
 				return err
 			}
-			if err := releaseMessageRef(txn, rec.MsgID); err != nil {
+		}
+		for _, msgID := range msgIDs {
+			if err := releaseMessageRef(txn, msgID); err != nil {
 				return err
 			}
 		}
@@ -409,19 +727,33 @@ func (s *Store) LoadQueues() ([]*QueueRecord, error) {
 
 // SaveBinding persists a binding record.
 func (s *Store) SaveBinding(b *BindingRecord) error {
+	if err := s.checkFailpoint(FailpointSaveBinding); err != nil {
+		return err
+	}
 	bb, err := json.Marshal(b)
 	if err != nil {
 		return err
 	}
+	key, err := bindingKey(b.Exchange, b.Queue, b.RoutingKey, b.Arguments)
+	if err != nil {
+		return err
+	}
 	return s.db.Update(func(txn *badger.Txn) error {
-		return txn.Set(bindingKey(b.Exchange, b.Queue, b.RoutingKey), bb)
+		if err := s.checkFailpoint(FailpointTxCommit); err != nil {
+			return err
+		}
+		return txn.Set(key, bb)
 	})
 }
 
 // DeleteBinding removes a binding record.
-func (s *Store) DeleteBinding(exchange, queue, routingKey string) error {
+func (s *Store) DeleteBinding(exchange, queue, routingKey string, arguments Table) error {
+	key, err := bindingKey(exchange, queue, routingKey, arguments)
+	if err != nil {
+		return err
+	}
 	return s.db.Update(func(txn *badger.Txn) error {
-		txn.Delete(bindingKey(exchange, queue, routingKey))
+		txn.Delete(key)
 		return nil
 	})
 }
@@ -483,13 +815,22 @@ func (s *Store) NextSeq(queue string) (uint64, error) {
 
 // PublishPersistent atomically stores a payload and all of its queue indexes.
 func (s *Store) PublishPersistent(m *MessageRecord, queues []string) ([]QueueEntry, error) {
+	if err := s.checkFailpoint(FailpointEnqueue); err != nil {
+		return nil, err
+	}
 	if len(queues) == 0 {
 		return nil, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := qualification.Checkpoint("publish", m.MessageID, "before_commit"); err != nil {
+		return nil, err
+	}
 	entries := make([]QueueEntry, 0, len(queues))
 	err := s.db.Update(func(txn *badger.Txn) error {
+		if err := s.checkFailpoint(FailpointTxCommit); err != nil {
+			return err
+		}
 		messageID, err := incrementUint64(txn, []byte(prefixMessageSeq))
 		if err != nil {
 			return err
@@ -518,6 +859,9 @@ func (s *Store) PublishPersistent(m *MessageRecord, queues []string) ([]QueueEnt
 		return nil
 	})
 	if err != nil {
+		return nil, err
+	}
+	if err := qualification.Checkpoint("publish", m.MessageID, "after_commit"); err != nil {
 		return nil, err
 	}
 	return entries, nil
@@ -605,7 +949,7 @@ func (s *Store) SaveMessage(m *MessageRecord, queue string, seq uint64) error {
 }
 
 // SetIndexState updates the state of an index entry.
-func (s *Store) SetIndexState(queue string, seq uint64, state IndexState, deliveries uint8) error {
+func (s *Store) SetIndexState(queue string, seq uint64, state IndexState, deliveries uint32) error {
 	return s.db.Update(func(txn *badger.Txn) error {
 		key := indexKey(queue, seq)
 		item, err := txn.Get(key)
@@ -625,6 +969,15 @@ func (s *Store) SetIndexState(queue string, seq uint64, state IndexState, delive
 	})
 }
 
+// Requeue moves a delivered index back to ready with an injectable failure
+// point used to verify broker bookkeeping rollback.
+func (s *Store) Requeue(queue string, seq uint64, deliveries uint32) error {
+	if err := s.checkFailpoint(FailpointNack); err != nil {
+		return err
+	}
+	return s.SetIndexState(queue, seq, IndexReady, deliveries)
+}
+
 // DeleteMessage removes a message and its index entry.
 func (s *Store) DeleteMessage(queue string, seq, msgID uint64) error {
 	return s.Settle(queue, seq, msgID)
@@ -632,7 +985,17 @@ func (s *Store) DeleteMessage(queue string, seq, msgID uint64) error {
 
 // Settle removes one queue index and releases its payload reference.
 func (s *Store) Settle(queue string, seq, msgID uint64) error {
-	return s.db.Update(func(txn *badger.Txn) error {
+	if err := s.checkFailpoint(FailpointAck); err != nil {
+		return err
+	}
+	identifier := fmt.Sprintf("%s:%d", queue, seq)
+	if err := qualification.Checkpoint("ack", identifier, "before_commit"); err != nil {
+		return err
+	}
+	err := s.db.Update(func(txn *badger.Txn) error {
+		if err := s.checkFailpoint(FailpointTxCommit); err != nil {
+			return err
+		}
 		key := indexKey(queue, seq)
 		item, err := txn.Get(key)
 		if err != nil {
@@ -650,6 +1013,10 @@ func (s *Store) Settle(queue string, seq, msgID uint64) error {
 		}
 		return releaseMessageRef(txn, msgID)
 	})
+	if err != nil {
+		return err
+	}
+	return qualification.Checkpoint("ack", identifier, "after_commit")
 }
 
 // LoadMessage loads a message by id.
@@ -841,8 +1208,14 @@ func indexPrefix(queue string) []byte { return []byte(prefixIndex + queue + ":")
 func indexKey(queue string, seq uint64) []byte {
 	return []byte(prefixIndex + queue + ":" + uintToString(seq))
 }
-func bindingKey(exchange, queue, routingKey string) []byte {
-	return []byte(prefixBinding + strings.Join([]string{exchange, queue, routingKey}, "\x00"))
+func bindingKey(exchange, queue, routingKey string, arguments Table) ([]byte, error) {
+	encoded, err := amqp.EncodeTableStrict(amqp.Table(arguments))
+	if err != nil {
+		return nil, err
+	}
+	digest := sha256.Sum256(encoded)
+	key := []byte(prefixBinding + strings.Join([]string{exchange, queue, routingKey}, "\x00") + "\x00")
+	return append(key, digest[:]...), nil
 }
 
 func uintToString(v uint64) string {
@@ -854,14 +1227,14 @@ func uintToString(v uint64) string {
 // ---- index encoding ----
 
 // Index entries are encoded as fixed binary records for compactness.
-// Layout: msgID(8) state(1) seq(8) deliveries(1) enqueuedAt(8)  = 26 bytes
+// Layout: msgID(8) state(1) seq(8) deliveries(4) enqueuedAt(8) = 29 bytes.
 func encodeIndex(r *IndexRecord) []byte {
-	b := make([]byte, 26)
+	b := make([]byte, 29)
 	binary.BigEndian.PutUint64(b[0:8], r.MsgID)
 	b[8] = byte(r.State)
 	binary.BigEndian.PutUint64(b[9:17], r.Seq)
-	b[17] = r.Deliveries
-	binary.BigEndian.PutUint64(b[18:26], uint64(r.EnqueuedAt))
+	binary.BigEndian.PutUint32(b[17:21], r.Deliveries)
+	binary.BigEndian.PutUint64(b[21:29], uint64(r.EnqueuedAt))
 	return b
 }
 
@@ -869,11 +1242,21 @@ func decodeIndex(b []byte) *IndexRecord {
 	if len(b) < 26 {
 		return &IndexRecord{}
 	}
+	if len(b) >= 29 {
+		return &IndexRecord{
+			MsgID:      binary.BigEndian.Uint64(b[0:8]),
+			State:      IndexState(b[8]),
+			Seq:        binary.BigEndian.Uint64(b[9:17]),
+			Deliveries: binary.BigEndian.Uint32(b[17:21]),
+			EnqueuedAt: int64(binary.BigEndian.Uint64(b[21:29])),
+		}
+	}
+	// Legacy records used a one-byte delivery counter.
 	return &IndexRecord{
 		MsgID:      binary.BigEndian.Uint64(b[0:8]),
 		State:      IndexState(b[8]),
 		Seq:        binary.BigEndian.Uint64(b[9:17]),
-		Deliveries: b[17],
+		Deliveries: uint32(b[17]),
 		EnqueuedAt: int64(binary.BigEndian.Uint64(b[18:26])),
 	}
 }

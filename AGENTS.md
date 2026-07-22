@@ -35,7 +35,7 @@ Integration smoke tests (require the broker to be running):
 ```bash
 python3 scripts/test_pika.py        # pika publish+consume
 python3 scripts/test_celery.py      # celery task (needs a worker running)
-python3 -m celery -A scripts.test_celery worker --loglevel=info -P solo
+python3 -m celery -A scripts.test_celery worker --loglevel=info -P solo --without-mingle --without-gossip
 python3 scripts/benchmark.py        # throughput benchmark
 ```
 
@@ -65,8 +65,11 @@ server.dispatchLoop -> broker.Dispatch -> Channel.Deliver -> client
 ## Known limitations
 
 - Single node only (no clustering / replication)
-- TLS not implemented (PLAIN auth only, accepts any credentials)
-- `x-message-ttl` / `x-expires` are parsed but not actively enforced by a
-  background reaper yet
-- Priority queues: argument is parsed; strict priority ordering of the ready
-  list is not yet implemented (FIFO only)
+- Native TLS is not implemented; PLAIN credentials are validated but require
+  a private network, VPN, or trusted TLS proxy for transport security.
+- Queue TTL, queue expiry, and per-message expiration are not implemented and
+  are rejected explicitly.
+- Priority queues and non-zero message priority are not implemented and are
+  rejected explicitly.
+- Exchange-to-exchange bindings are not implemented and return
+  `NOT_IMPLEMENTED`.

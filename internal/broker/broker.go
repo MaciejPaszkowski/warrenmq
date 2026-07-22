@@ -4,9 +4,12 @@
 package broker
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +28,21 @@ var ErrAlreadyExists = errors.New("broker: already exists")
 
 // ErrPreconditionFailed maps to AMQP precondition-failed reply code 406.
 var ErrPreconditionFailed = errors.New("broker: precondition failed")
+
+// ErrAccessRefused maps to AMQP access-refused reply code 403.
+var ErrAccessRefused = errors.New("broker: access refused")
+
+// ErrResourceLocked is returned when a different connection accesses an
+// exclusive queue.
+var ErrResourceLocked = errors.New("broker: resource locked")
+
+// ErrDeliveryLimitReached indicates that a recover/redelivery request moved
+// the message to its dead-letter destination instead of delivering it again.
+var ErrDeliveryLimitReached = errors.New("broker: delivery limit reached")
+
+// ErrQueueFull indicates that a queue configured with reject-publish overflow
+// cannot accept another message.
+var ErrQueueFull = errors.New("broker: queue full")
 
 // Exchange holds an AMQP exchange in memory.
 type Exchange struct {
@@ -52,26 +70,31 @@ type Queue struct {
 	Exclusive  bool
 	AutoDelete bool
 	Arguments  amqp.Table
+	Owner      string
 
 	mu           sync.Mutex
 	ready        []*storage.IndexRecord
 	delivered    map[uint64]*storage.IndexRecord
+	deliveredAt  map[uint64]time.Time
 	consumers    []*Consumer
 	redelivered  map[uint64]bool
 	nextConsumer int
+	reserved     uint32
 
 	// transient holds bodies and properties for non-persistent messages.
 	transient map[uint64]*transientRecord
 
-	messageTTL    time.Duration
-	expiresAt     time.Time
-	maxPriority   int
 	dlx           string
 	dlxSet        bool
 	dlxRoutingKey string
-	deliveryLimit uint8
+	deliveryLimit uint32
+	maxLength     uint32
+	overflow      string
 
-	lastActive time.Time
+	lastActive         time.Time
+	hadConsumer        bool
+	deadLetterFailures uint8
+	deadLetterRetryAt  time.Time
 }
 
 type transientRecord struct {
@@ -81,6 +104,21 @@ type transientRecord struct {
 	routingKey string
 }
 
+// GetDelivery is a message reserved by Basic.Get. The reservation remains in
+// the delivered state until it is acknowledged or rolled back.
+type GetDelivery struct {
+	Queue        string
+	Seq          uint64
+	MsgID        uint64
+	Deliveries   uint32
+	Redelivered  bool
+	Exchange     string
+	RoutingKey   string
+	Properties   *amqp.MessageProperties
+	Body         []byte
+	MessageCount uint32
+}
+
 // Consumer represents a Basic.Consume registration.
 type Consumer struct {
 	Tag       string
@@ -88,6 +126,7 @@ type Consumer struct {
 	Channel   Channel
 	NoAck     bool
 	Exclusive bool
+	SessionID string
 }
 
 // Channel is the per-connection channel the broker needs to deliver messages
@@ -96,7 +135,7 @@ type Consumer struct {
 type Channel interface {
 	Deliver(consumerTag string, deliveryTag uint64, redelivered bool, exchange, routingKey string, props *amqp.MessageProperties, body []byte) error
 	CanAccept(consumerTag string) bool
-	ReserveUnacked(consumerTag, queue string, seq, msgID uint64, deliveries uint8) (uint64, bool)
+	ReserveUnacked(consumerTag, queue string, seq, msgID uint64, deliveries uint32) (uint64, bool)
 	ReleaseUnacked(deliveryTag uint64)
 	AckConfirm(deliveryTag uint64)
 	NackConfirm(deliveryTag uint64)
@@ -158,6 +197,12 @@ func (b *Broker) Recover() error {
 		return fmt.Errorf("load queues: %w", err)
 	}
 	for _, q := range queues {
+		if q.Exclusive {
+			if err := b.store.DeleteQueue(q.Name); err != nil {
+				return fmt.Errorf("remove recovered exclusive queue %s: %w", q.Name, err)
+			}
+			continue
+		}
 		bb := b.newQueue(q.Name, q.Durable, q.Exclusive, q.AutoDelete, amqp.Table(q.Arguments))
 		b.queues[q.Name] = bb
 		// auto-bind recovered queues to the default exchange
@@ -207,8 +252,20 @@ func (b *Broker) Recover() error {
 func (b *Broker) DeclareExchange(name, etype string, passive, durable, autoDelete, internal bool, args amqp.Table) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if !passive && autoDelete {
+		return fmt.Errorf("%w: auto-delete exchanges are not supported", ErrPreconditionFailed)
+	}
+	if !passive && len(args) > 0 {
+		if _, err := amqp.EncodeTableStrict(args); err != nil {
+			return fmt.Errorf("%w: invalid exchange arguments: %v", ErrPreconditionFailed, err)
+		}
+		return fmt.Errorf("%w: exchange arguments are not supported", ErrPreconditionFailed)
+	}
 	if ex, ok := b.exchanges[name]; ok {
-		if passive && ex.Type != etype {
+		if passive {
+			return nil
+		}
+		if ex.Type != etype || ex.Durable != durable || ex.AutoDelete != autoDelete || ex.Internal != internal || !equalArgs(ex.Arguments, args) {
 			return ErrPreconditionFailed
 		}
 		return nil
@@ -225,14 +282,16 @@ func (b *Broker) DeclareExchange(name, etype string, passive, durable, autoDelet
 		Name: name, Type: etype, Durable: durable,
 		AutoDelete: autoDelete, Internal: internal, Arguments: args,
 	}
-	b.exchanges[name] = ex
 	if durable {
 		err := b.store.SaveExchange(&storage.ExchangeRecord{
 			Name: name, Type: etype, Durable: durable,
 			AutoDelete: autoDelete, Internal: internal, Arguments: storage.Table(args),
 		})
-		return b.recordStorageFailure(err)
+		if err != nil {
+			return b.recordStorageFailure(err)
+		}
 	}
+	b.exchanges[name] = ex
 	return nil
 }
 
@@ -240,6 +299,9 @@ func (b *Broker) DeclareExchange(name, etype string, passive, durable, autoDelet
 func (b *Broker) DeleteExchange(name string, ifUnused bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if name == "" {
+		return ErrPreconditionFailed
+	}
 	ex, ok := b.exchanges[name]
 	if !ok {
 		return ErrNotFound
@@ -247,30 +309,34 @@ func (b *Broker) DeleteExchange(name string, ifUnused bool) error {
 	if ifUnused && len(ex.bindings) > 0 {
 		return ErrPreconditionFailed
 	}
-	delete(b.exchanges, name)
-	for _, bd := range ex.bindings {
-		if q, ok := b.queues[bd.Queue]; ok {
-			q.mu.Lock()
-			// note: bindings stored on queue side are not tracked, only on exchange
-			q.mu.Unlock()
+	if ex.Durable {
+		if err := b.store.DeleteExchange(name); err != nil {
+			return b.recordStorageFailure(err)
 		}
 	}
-	if ex.Durable {
-		return b.recordStorageFailure(b.store.DeleteExchange(name))
-	}
+	delete(b.exchanges, name)
 	return nil
 }
 
 // BindQueue binds a queue to an exchange with a routing key.
 func (b *Broker) BindQueue(queue, exchange, routingKey string, args amqp.Table) error {
+	return b.BindQueueFor("", queue, exchange, routingKey, args)
+}
+
+// BindQueueFor binds a queue after enforcing exclusive ownership.
+func (b *Broker) BindQueueFor(sessionID, queue, exchange, routingKey string, args amqp.Table) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	ex, ok := b.exchanges[exchange]
 	if !ok {
 		return ErrNotFound
 	}
-	if _, ok := b.queues[queue]; !ok {
+	q, ok := b.queues[queue]
+	if !ok {
 		return ErrNotFound
+	}
+	if err := checkQueueOwner(q, sessionID); err != nil {
+		return err
 	}
 	for _, bd := range ex.bindings {
 		if bd.Queue == queue && bd.RoutingKey == routingKey && equalArgs(bd.Arguments, args) {
@@ -280,30 +346,46 @@ func (b *Broker) BindQueue(queue, exchange, routingKey string, args amqp.Table) 
 	bd := &Binding{
 		Exchange: exchange, Queue: queue, RoutingKey: routingKey, Arguments: args,
 	}
-	ex.bindings = append(ex.bindings, bd)
-	if q := b.queues[queue]; q.Durable {
+	if ex.Durable && q.Durable {
 		err := b.store.SaveBinding(&storage.BindingRecord{
 			Exchange: exchange, Queue: queue, RoutingKey: routingKey, Arguments: storage.Table(args),
 		})
-		return b.recordStorageFailure(err)
+		if err != nil {
+			return b.recordStorageFailure(err)
+		}
 	}
+	ex.bindings = append(ex.bindings, bd)
 	return nil
 }
 
 // UnbindQueue removes a binding.
 func (b *Broker) UnbindQueue(queue, exchange, routingKey string, args amqp.Table) error {
+	return b.UnbindQueueFor("", queue, exchange, routingKey, args)
+}
+
+// UnbindQueueFor removes a binding after enforcing exclusive ownership.
+func (b *Broker) UnbindQueueFor(sessionID, queue, exchange, routingKey string, args amqp.Table) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	ex, ok := b.exchanges[exchange]
 	if !ok {
 		return ErrNotFound
 	}
+	q, ok := b.queues[queue]
+	if !ok {
+		return ErrNotFound
+	}
+	if err := checkQueueOwner(q, sessionID); err != nil {
+		return err
+	}
 	for i, bd := range ex.bindings {
-		if bd.Queue == queue && bd.RoutingKey == routingKey {
-			ex.bindings = append(ex.bindings[:i], ex.bindings[i+1:]...)
-			if q := b.queues[queue]; q.Durable {
-				return b.recordStorageFailure(b.store.DeleteBinding(exchange, queue, routingKey))
+		if bd.Queue == queue && bd.RoutingKey == routingKey && equalArgs(bd.Arguments, args) {
+			if ex.Durable && q.Durable {
+				if err := b.store.DeleteBinding(exchange, queue, routingKey, storage.Table(args)); err != nil {
+					return b.recordStorageFailure(err)
+				}
 			}
+			ex.bindings = append(ex.bindings[:i], ex.bindings[i+1:]...)
 			return nil
 		}
 	}
@@ -312,12 +394,20 @@ func (b *Broker) UnbindQueue(queue, exchange, routingKey string, args amqp.Table
 
 // DeclareQueue declares a queue.
 func (b *Broker) DeclareQueue(name string, passive, durable, exclusive, autoDelete bool, args amqp.Table) (string, error) {
+	return b.DeclareQueueFor("", name, passive, durable, exclusive, autoDelete, args)
+}
+
+// DeclareQueueFor declares a queue owned by sessionID when it is exclusive.
+func (b *Broker) DeclareQueueFor(sessionID, name string, passive, durable, exclusive, autoDelete bool, args amqp.Table) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := validateQueueArgs(args); err != nil {
 		return "", err
 	}
 	if q, ok := b.queues[name]; ok {
+		if err := checkQueueOwner(q, sessionID); err != nil {
+			return "", err
+		}
 		if passive {
 			return name, nil
 		}
@@ -330,16 +420,15 @@ func (b *Broker) DeclareQueue(name string, passive, durable, exclusive, autoDele
 		return "", ErrNotFound
 	}
 	if name == "" {
-		name = generateName()
+		var err error
+		name, err = generateName()
+		if err != nil {
+			return "", err
+		}
 	}
 	q := b.newQueue(name, durable, exclusive, autoDelete, args)
-	b.queues[name] = q
-	// auto-bind every queue to the default exchange (name "") with routing
-	// key equal to the queue name, mirroring RabbitMQ behaviour.
-	if def, ok := b.exchanges[""]; ok {
-		def.bindings = append(def.bindings, &Binding{
-			Exchange: "", Queue: name, RoutingKey: name,
-		})
+	if exclusive {
+		q.Owner = sessionID
 	}
 	if durable {
 		if err := b.store.SaveQueue(&storage.QueueRecord{
@@ -347,20 +436,38 @@ func (b *Broker) DeclareQueue(name string, passive, durable, exclusive, autoDele
 			AutoDelete: autoDelete, Arguments: storage.Table(args),
 		}); err != nil {
 			b.recordStorageFailure(err)
-			delete(b.queues, name)
 			return "", err
 		}
+	}
+	b.queues[name] = q
+	// Auto-bind every queue to the default exchange after durable state commits.
+	if def, ok := b.exchanges[""]; ok {
+		def.bindings = append(def.bindings, &Binding{Exchange: "", Queue: name, RoutingKey: name})
 	}
 	return name, nil
 }
 
 // DeleteQueue removes a queue and its bindings.
 func (b *Broker) DeleteQueue(name string, ifUnused, ifEmpty bool) (uint32, error) {
+	return b.DeleteQueueFor("", name, ifUnused, ifEmpty)
+}
+
+// DeleteQueueFor deletes a queue after enforcing exclusive ownership.
+func (b *Broker) DeleteQueueFor(sessionID, name string, ifUnused, ifEmpty bool) (uint32, error) {
+	return b.deleteQueue(sessionID, name, ifUnused, ifEmpty, true)
+}
+
+func (b *Broker) deleteQueue(sessionID, name string, ifUnused, ifEmpty, enforceOwner bool) (uint32, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	q, ok := b.queues[name]
 	if !ok {
 		return 0, ErrNotFound
+	}
+	if enforceOwner {
+		if err := checkQueueOwner(q, sessionID); err != nil {
+			return 0, err
+		}
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -392,11 +499,19 @@ func (b *Broker) DeleteQueue(name string, ifUnused, ifEmpty bool) (uint32, error
 
 // PurgeQueue removes all ready messages from a queue, returning count.
 func (b *Broker) PurgeQueue(name string) (uint32, error) {
+	return b.PurgeQueueFor("", name)
+}
+
+// PurgeQueueFor purges a queue after enforcing exclusive ownership.
+func (b *Broker) PurgeQueueFor(sessionID, name string) (uint32, error) {
 	b.mu.Lock()
 	q, ok := b.queues[name]
 	b.mu.Unlock()
 	if !ok {
 		return 0, ErrNotFound
+	}
+	if err := checkQueueOwner(q, sessionID); err != nil {
+		return 0, err
 	}
 	q.mu.Lock()
 	count := uint32(len(q.ready))
@@ -420,11 +535,19 @@ func (b *Broker) PurgeQueue(name string) (uint32, error) {
 
 // QueueStats returns message/consumer counts for a queue.
 func (b *Broker) QueueStats(name string) (ready, consumers int, err error) {
+	return b.QueueStatsFor("", name)
+}
+
+// QueueStatsFor returns queue counts after enforcing exclusive ownership.
+func (b *Broker) QueueStatsFor(sessionID, name string) (ready, consumers int, err error) {
 	b.mu.RLock()
 	q, ok := b.queues[name]
 	b.mu.RUnlock()
 	if !ok {
 		return 0, 0, ErrNotFound
+	}
+	if err := checkQueueOwner(q, sessionID); err != nil {
+		return 0, 0, err
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -433,11 +556,19 @@ func (b *Broker) QueueStats(name string) (ready, consumers int, err error) {
 
 // AddConsumer registers a consumer on a queue.
 func (b *Broker) AddConsumer(c *Consumer) error {
+	return b.AddConsumerFor(c.SessionID, c)
+}
+
+// AddConsumerFor registers a consumer after enforcing queue ownership.
+func (b *Broker) AddConsumerFor(sessionID string, c *Consumer) error {
 	b.mu.RLock()
 	q, ok := b.queues[c.Queue]
 	b.mu.RUnlock()
 	if !ok {
 		return ErrNotFound
+	}
+	if err := checkQueueOwner(q, sessionID); err != nil {
+		return err
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -445,11 +576,16 @@ func (b *Broker) AddConsumer(c *Consumer) error {
 		return ErrPreconditionFailed
 	}
 	for _, existing := range q.consumers {
+		if existing.Exclusive {
+			return ErrPreconditionFailed
+		}
 		if existing.Tag == c.Tag {
 			return fmt.Errorf("consumer tag %q already in use", c.Tag)
 		}
 	}
+	c.SessionID = sessionID
 	q.consumers = append(q.consumers, c)
+	q.hadConsumer = true
 	q.lastActive = time.Now()
 	return nil
 }
@@ -463,57 +599,103 @@ func (b *Broker) RemoveConsumer(queue, tag string) {
 		return
 	}
 	q.mu.Lock()
+	removed := false
 	for i, c := range q.consumers {
 		if c.Tag == tag {
 			q.consumers = append(q.consumers[:i], q.consumers[i+1:]...)
+			removed = true
 			break
 		}
 	}
+	shouldDelete := removed && q.AutoDelete && q.hadConsumer && len(q.consumers) == 0
 	q.mu.Unlock()
+	if shouldDelete {
+		if _, err := b.deleteQueue("", queue, false, false, false); err != nil && !errors.Is(err, ErrNotFound) {
+			b.log.Error("auto-delete queue failed", "queue", queue, "err", err)
+		}
+	}
 }
 
-// Publish routes a message to all matching queues.
-func (b *Broker) Publish(exchange, routingKey string, props *amqp.MessageProperties, body []byte) error {
+// Publish routes a message to all matching queues and returns the number of
+// queues that accepted it.
+func (b *Broker) Publish(exchange, routingKey string, props *amqp.MessageProperties, body []byte) (int, error) {
+	if props != nil {
+		if _, err := amqp.EncodeTableStrict(props.Headers); err != nil {
+			return 0, fmt.Errorf("%w: invalid message headers: %v", ErrPreconditionFailed, err)
+		}
+		if props.Expiration != "" {
+			return 0, fmt.Errorf("%w: per-message expiration is not supported", ErrPreconditionFailed)
+		}
+		if props.Priority != 0 {
+			return 0, fmt.Errorf("%w: message priority is not supported", ErrPreconditionFailed)
+		}
+	}
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	ex, ok := b.exchanges[exchange]
 	if !ok {
-		return ErrNotFound
+		return 0, ErrNotFound
+	}
+	if ex.Internal {
+		return 0, ErrAccessRefused
 	}
 	targets := b.route(ex, routingKey, props)
 	if len(targets) == 0 {
-		return nil
+		return 0, nil
 	}
 	for _, target := range targets {
 		if b.queues[target] == nil {
-			return fmt.Errorf("binding targets missing queue %s", target)
+			return 0, fmt.Errorf("binding targets missing queue %s", target)
 		}
 	}
+	reservations, err := b.reservePublishCapacity(targets)
+	if err != nil {
+		return 0, err
+	}
+	defer releasePublishCapacity(reservations)
 	persistent := props != nil && props.DeliveryMode == amqp.DeliveryPersistent
 	if persistent {
-		message := &storage.MessageRecord{
-			Body: body, ContentType: props.ContentType, ContentEncoding: props.ContentEncoding,
-			Headers: storage.Table(props.Headers), DeliveryMode: props.DeliveryMode,
-			Priority: props.Priority, CorrelationID: props.CorrelationID, ReplyTo: props.ReplyTo,
-			Expiration: props.Expiration, MessageID: props.MessageID, Timestamp: props.Timestamp,
-			Type: props.Type, UserID: props.UserID, AppID: props.AppID, Exchange: exchange,
-			RoutingKey: routingKey, CreatedAt: time.Now().UnixMilli(),
+		var durableTargets, transientTargets []string
+		for _, target := range targets {
+			if b.queues[target].Durable {
+				durableTargets = append(durableTargets, target)
+			} else {
+				transientTargets = append(transientTargets, target)
+			}
 		}
-		entries, err := b.store.PublishPersistent(message, targets)
-		if err != nil {
-			return b.recordStorageFailure(err)
+		if len(durableTargets) > 0 {
+			message := &storage.MessageRecord{
+				Body: body, ContentType: props.ContentType, ContentEncoding: props.ContentEncoding,
+				Headers: storage.Table(props.Headers), DeliveryMode: props.DeliveryMode,
+				Priority: props.Priority, CorrelationID: props.CorrelationID, ReplyTo: props.ReplyTo,
+				Expiration: props.Expiration, MessageID: props.MessageID, Timestamp: props.Timestamp,
+				Type: props.Type, UserID: props.UserID, AppID: props.AppID, Exchange: exchange,
+				RoutingKey: routingKey, CreatedAt: time.Now().UnixMilli(),
+			}
+			entries, err := b.store.PublishPersistent(message, durableTargets)
+			if err != nil {
+				return 0, b.recordStorageFailure(err)
+			}
+			for _, entry := range entries {
+				q := b.queues[entry.Queue]
+				commitPublishCapacity(reservations, entry.Queue, func() {
+					q.ready = append(q.ready, entry.Index)
+				})
+			}
 		}
-		for _, entry := range entries {
-			q := b.queues[entry.Queue]
-			q.mu.Lock()
-			q.ready = append(q.ready, entry.Index)
-			q.mu.Unlock()
+		if len(transientTargets) > 0 {
+			msgID := b.msgID.Add(1)
+			for _, target := range transientTargets {
+				if err := b.enqueueReserved(target, exchange, routingKey, props, body, msgID, reservations); err != nil {
+					return 0, err
+				}
+			}
 		}
 	} else {
 		msgID := b.msgID.Add(1)
 		for _, target := range targets {
-			if err := b.enqueue(target, exchange, routingKey, props, body, msgID); err != nil {
-				return err
+			if err := b.enqueueReserved(target, exchange, routingKey, props, body, msgID, reservations); err != nil {
+				return 0, err
 			}
 		}
 	}
@@ -521,7 +703,179 @@ func (b *Broker) Publish(exchange, routingKey string, props *amqp.MessagePropert
 		b.addQueueMetric(target, func(m *QueueMetrics) { m.Published++ })
 	}
 	b.notifyDispatch()
-	return nil
+	return len(targets), nil
+}
+
+// reservePublishCapacity atomically accounts for publications that have not
+// reached a queue's ready list yet. This closes the race between concurrent
+// publisher confirms without holding queue locks during storage transactions.
+type capacityReservation struct {
+	name     string
+	queue    *Queue
+	counted  bool
+	consumed bool
+}
+
+func (b *Broker) reservePublishCapacity(targets []string) ([]*capacityReservation, error) {
+	reservations := make([]*capacityReservation, 0, len(targets))
+	for _, name := range targets {
+		q := b.queues[name]
+		q.mu.Lock()
+		if q.maxLength > 0 && uint64(len(q.ready))+uint64(q.reserved) >= uint64(q.maxLength) {
+			q.mu.Unlock()
+			releasePublishCapacity(reservations)
+			return nil, fmt.Errorf("%w: queue %q reached x-max-length=%d", ErrQueueFull, name, q.maxLength)
+		}
+		counted := q.maxLength > 0
+		if counted {
+			q.reserved++
+		}
+		q.mu.Unlock()
+		reservations = append(reservations, &capacityReservation{name: name, queue: q, counted: counted})
+	}
+	return reservations, nil
+}
+
+func releasePublishCapacity(reservations []*capacityReservation) {
+	for _, reservation := range reservations {
+		if reservation.counted && !reservation.consumed {
+			reservation.queue.mu.Lock()
+			reservation.queue.reserved--
+			reservation.queue.mu.Unlock()
+			reservation.consumed = true
+		}
+	}
+}
+
+func commitPublishCapacity(reservations []*capacityReservation, name string, commit func()) {
+	for _, reservation := range reservations {
+		if reservation.name != name {
+			continue
+		}
+		reservation.queue.mu.Lock()
+		if reservation.counted {
+			reservation.queue.reserved--
+		}
+		commit()
+		reservation.consumed = true
+		reservation.queue.mu.Unlock()
+		return
+	}
+}
+
+// Get reserves the next ready message for Basic.Get.
+func (b *Broker) Get(queue string) (*GetDelivery, error) {
+	return b.GetFor("", queue)
+}
+
+// GetFor reserves a message after enforcing exclusive ownership.
+func (b *Broker) GetFor(sessionID, queue string) (*GetDelivery, error) {
+	b.mu.RLock()
+	q := b.queues[queue]
+	b.mu.RUnlock()
+	if q == nil {
+		return nil, ErrNotFound
+	}
+	if err := checkQueueOwner(q, sessionID); err != nil {
+		return nil, err
+	}
+
+	q.mu.Lock()
+	if len(q.ready) == 0 {
+		q.mu.Unlock()
+		return nil, nil
+	}
+	rec := q.ready[0]
+	q.ready = q.ready[1:]
+	remaining := len(q.ready)
+	q.mu.Unlock()
+
+	props, body, exchange, routingKey, err := b.loadDelivery(queue, rec)
+	if err != nil {
+		q.mu.Lock()
+		q.ready = append([]*storage.IndexRecord{rec}, q.ready...)
+		q.mu.Unlock()
+		return nil, err
+	}
+	rec.Deliveries = incrementDeliveries(rec.Deliveries)
+	if rec.Seq != 0 {
+		if err := b.store.SetIndexState(queue, rec.Seq, storage.IndexDelivered, rec.Deliveries); err != nil {
+			q.mu.Lock()
+			q.ready = append([]*storage.IndexRecord{rec}, q.ready...)
+			q.mu.Unlock()
+			return nil, b.recordStorageFailure(err)
+		}
+	}
+	rec.State = storage.IndexDelivered
+	q.mu.Lock()
+	key := entryKey(rec)
+	q.delivered[key] = rec
+	q.deliveredAt[key] = time.Now()
+	q.mu.Unlock()
+	return &GetDelivery{
+		Queue: queue, Seq: rec.Seq, MsgID: rec.MsgID, Deliveries: rec.Deliveries,
+		Redelivered: rec.Deliveries > 1, Exchange: exchange, RoutingKey: routingKey,
+		Properties: props, Body: body, MessageCount: uint32(remaining),
+	}, nil
+}
+
+// ReleaseSession removes exclusive queues owned by a disconnected session.
+func (b *Broker) ReleaseSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	b.mu.RLock()
+	var owned []string
+	for name, queue := range b.queues {
+		if queue.Exclusive && queue.Owner == sessionID {
+			owned = append(owned, name)
+		}
+	}
+	b.mu.RUnlock()
+	for _, name := range owned {
+		if _, err := b.deleteQueue(sessionID, name, false, false, true); err != nil && !errors.Is(err, ErrNotFound) {
+			b.log.Error("release exclusive queue failed", "queue", name, "session", sessionID, "err", err)
+		}
+	}
+}
+
+// RollbackGet makes a failed Basic.Get response visible again.
+func (b *Broker) RollbackGet(delivery *GetDelivery) error {
+	if delivery == nil {
+		return nil
+	}
+	return b.Nack(delivery.Queue, delivery.Seq, delivery.MsgID, delivery.Deliveries, true)
+}
+
+func (b *Broker) loadDelivery(queue string, rec *storage.IndexRecord) (*amqp.MessageProperties, []byte, string, string, error) {
+	if rec.Seq != 0 {
+		msg, err := b.store.LoadMessage(rec.MsgID)
+		if err != nil {
+			return nil, nil, "", "", b.recordStorageFailure(err)
+		}
+		props := &amqp.MessageProperties{
+			ContentType: msg.ContentType, ContentEncoding: msg.ContentEncoding,
+			Headers: amqpHeaders(msg.Headers), DeliveryMode: msg.DeliveryMode,
+			Priority: msg.Priority, CorrelationID: msg.CorrelationID, ReplyTo: msg.ReplyTo,
+			Expiration: msg.Expiration, MessageID: msg.MessageID, Timestamp: msg.Timestamp,
+			Type: msg.Type, UserID: msg.UserID, AppID: msg.AppID,
+		}
+		return props, msg.Body, msg.Exchange, msg.RoutingKey, nil
+	}
+
+	b.mu.RLock()
+	q := b.queues[queue]
+	b.mu.RUnlock()
+	if q == nil {
+		return nil, nil, "", "", ErrNotFound
+	}
+	q.mu.Lock()
+	transient := q.transient[rec.MsgID]
+	q.mu.Unlock()
+	if transient == nil {
+		return nil, nil, "", "", fmt.Errorf("transient message %d not found", rec.MsgID)
+	}
+	return transient.props, transient.body, transient.exchange, transient.routingKey, nil
 }
 
 func (b *Broker) route(ex *Exchange, routingKey string, props *amqp.MessageProperties) []string {
@@ -561,18 +915,32 @@ func (b *Broker) route(ex *Exchange, routingKey string, props *amqp.MessagePrope
 }
 
 func (b *Broker) enqueue(queueName, exchange, routingKey string, props *amqp.MessageProperties, body []byte, msgID uint64) error {
+	return b.enqueueReserved(queueName, exchange, routingKey, props, body, msgID, nil)
+}
+
+func (b *Broker) enqueueReserved(queueName, exchange, routingKey string, props *amqp.MessageProperties, body []byte, msgID uint64, reservations []*capacityReservation) error {
 	q := b.queues[queueName]
-	q.mu.Lock()
-	if q.transient == nil {
-		q.transient = make(map[uint64]*transientRecord)
+	if q == nil {
+		return fmt.Errorf("queue %s vanished", queueName)
 	}
-	q.transient[msgID] = &transientRecord{
-		props: props, body: body, exchange: exchange, routingKey: routingKey,
+	commit := func() {
+		if q.transient == nil {
+			q.transient = make(map[uint64]*transientRecord)
+		}
+		q.transient[msgID] = &transientRecord{
+			props: props, body: body, exchange: exchange, routingKey: routingKey,
+		}
+		q.ready = append(q.ready, &storage.IndexRecord{
+			MsgID: msgID, State: storage.IndexReady, Seq: 0, EnqueuedAt: time.Now().UnixMilli(),
+		})
 	}
-	q.ready = append(q.ready, &storage.IndexRecord{
-		MsgID: msgID, State: storage.IndexReady, Seq: 0, EnqueuedAt: time.Now().UnixMilli(),
-	})
-	q.mu.Unlock()
+	if reservations != nil {
+		commitPublishCapacity(reservations, queueName, commit)
+	} else {
+		q.mu.Lock()
+		commit()
+		q.mu.Unlock()
+	}
 	return nil
 }
 
@@ -593,6 +961,10 @@ func (b *Broker) Dispatch() {
 func (b *Broker) dispatchQueue(q *Queue) {
 	for {
 		q.mu.Lock()
+		if time.Now().Before(q.deadLetterRetryAt) {
+			q.mu.Unlock()
+			return
+		}
 		if len(q.consumers) == 0 || len(q.ready) == 0 {
 			q.mu.Unlock()
 			return
@@ -673,7 +1045,7 @@ func (b *Broker) deliverToConsumer(queueName string, c *Consumer, rec *storage.I
 		exchange = t.exchange
 		routingKey = t.routingKey
 	}
-	rec.Deliveries++
+	rec.Deliveries = incrementDeliveries(rec.Deliveries)
 	if rec.Seq != 0 {
 		if err := b.store.SetIndexState(queueName, rec.Seq, storage.IndexDelivered, rec.Deliveries); err != nil {
 			return b.recordStorageFailure(err)
@@ -708,12 +1080,15 @@ func (b *Broker) deliverToConsumer(queueName string, c *Consumer, rec *storage.I
 	}
 	q := b.queues[queueName]
 	q.mu.Lock()
-	q.delivered[entryKey(rec)] = rec
+	key := entryKey(rec)
+	q.delivered[key] = rec
+	q.deliveredAt[key] = time.Now()
 	q.mu.Unlock()
 	if err := c.Channel.Deliver(c.Tag, deliveryTag, rec.Deliveries > 1, exchange, routingKey, props, body); err != nil {
 		c.Channel.ReleaseUnacked(deliveryTag)
 		q.mu.Lock()
 		delete(q.delivered, entryKey(rec))
+		delete(q.deliveredAt, entryKey(rec))
 		q.mu.Unlock()
 		if rec.Seq != 0 {
 			if rollbackErr := b.store.SetIndexState(queueName, rec.Seq, storage.IndexReady, rec.Deliveries); rollbackErr != nil {
@@ -743,7 +1118,7 @@ func (b *Broker) Ack(queue string, seq, msgID uint64) error {
 }
 
 // Nack requeues or dead-letters a message.
-func (b *Broker) Nack(queue string, seq, msgID uint64, deliveries uint8, requeue bool) error {
+func (b *Broker) Nack(queue string, seq, msgID uint64, deliveries uint32, requeue bool) error {
 	b.mu.RLock()
 	q := b.queues[queue]
 	b.mu.RUnlock()
@@ -756,7 +1131,6 @@ func (b *Broker) Nack(queue string, seq, msgID uint64, deliveries uint8, requeue
 	}
 	q.mu.Lock()
 	rec := q.delivered[key]
-	delete(q.delivered, key)
 	q.mu.Unlock()
 	if rec == nil {
 		rec = &storage.IndexRecord{MsgID: msgID, Seq: seq, Deliveries: deliveries}
@@ -768,12 +1142,16 @@ func (b *Broker) Nack(queue string, seq, msgID uint64, deliveries uint8, requeue
 			return nil
 		}
 		if seq != 0 {
-			if err := b.store.SetIndexState(queue, seq, storage.IndexReady, rec.Deliveries); err != nil {
+			if err := b.store.Requeue(queue, seq, rec.Deliveries); err != nil {
 				return b.recordStorageFailure(err)
 			}
 		}
 		rec.State = storage.IndexReady
 		q.mu.Lock()
+		if q.delivered[key] == rec {
+			delete(q.delivered, key)
+			delete(q.deliveredAt, key)
+		}
 		q.ready = append(q.ready, rec)
 		q.mu.Unlock()
 		b.addQueueMetric(queue, func(m *QueueMetrics) { m.Requeued++ })
@@ -790,7 +1168,7 @@ func (b *Broker) Nack(queue string, seq, msgID uint64, deliveries uint8, requeue
 }
 
 // Redeliver sends an in-flight delivery again to its original consumer.
-func (b *Broker) Redeliver(queueName, consumerTag string, deliveryTag, seq, msgID uint64, deliveries uint8) error {
+func (b *Broker) Redeliver(queueName, consumerTag string, deliveryTag, seq, msgID uint64, deliveries uint32) error {
 	b.mu.RLock()
 	q := b.queues[queueName]
 	b.mu.RUnlock()
@@ -805,9 +1183,21 @@ func (b *Broker) Redeliver(queueName, consumerTag string, deliveryTag, seq, msgI
 			break
 		}
 	}
+	record := q.delivered[func() uint64 {
+		if seq != 0 {
+			return seq
+		}
+		return msgID
+	}()]
 	q.mu.Unlock()
 	if consumer == nil {
 		return fmt.Errorf("consumer %s not found", consumerTag)
+	}
+	if q.deliveryLimit > 0 && record != nil && record.Deliveries >= q.deliveryLimit {
+		if err := b.deadLetter(q, record, "delivery_limit"); err != nil {
+			return err
+		}
+		return ErrDeliveryLimitReached
 	}
 	var props *amqp.MessageProperties
 	var body []byte
@@ -867,10 +1257,23 @@ func (b *Broker) deadLetterOrRestore(source *Queue, rec *storage.IndexRecord, re
 		rec.State = storage.IndexReady
 		source.mu.Lock()
 		delete(source.delivered, entryKey(rec))
+		delete(source.deliveredAt, entryKey(rec))
 		source.ready = append(source.ready, rec)
+		if source.deadLetterFailures < 8 {
+			source.deadLetterFailures++
+		}
+		delay := 100 * time.Millisecond * time.Duration(1<<source.deadLetterFailures)
+		if delay > 30*time.Second {
+			delay = 30 * time.Second
+		}
+		source.deadLetterRetryAt = time.Now().Add(delay)
 		source.mu.Unlock()
-		b.notifyDispatch()
+		return
 	}
+	source.mu.Lock()
+	source.deadLetterFailures = 0
+	source.deadLetterRetryAt = time.Time{}
+	source.mu.Unlock()
 }
 
 func (b *Broker) deadLetter(source *Queue, rec *storage.IndexRecord, reason string) error {
@@ -883,6 +1286,7 @@ func (b *Broker) deadLetter(source *Queue, rec *storage.IndexRecord, reason stri
 
 	var props *amqp.MessageProperties
 	var body []byte
+	var originalExchange string
 	var originalRoutingKey string
 	var persistentMessage *storage.MessageRecord
 	if rec.Seq != 0 {
@@ -891,8 +1295,9 @@ func (b *Broker) deadLetter(source *Queue, rec *storage.IndexRecord, reason stri
 			return b.recordStorageFailure(err)
 		}
 		persistentMessage = message
+		originalExchange = message.Exchange
 		originalRoutingKey = message.RoutingKey
-		props = &amqp.MessageProperties{Headers: amqpHeaders(message.Headers)}
+		props = propertiesFromMessage(message)
 		body = message.Body
 	} else {
 		source.mu.Lock()
@@ -901,21 +1306,22 @@ func (b *Broker) deadLetter(source *Queue, rec *storage.IndexRecord, reason stri
 		if transient == nil {
 			return fmt.Errorf("transient message %d not found", rec.MsgID)
 		}
-		props, body, originalRoutingKey = cloneProperties(transient.props), transient.body, transient.routingKey
+		props, body = cloneProperties(transient.props), transient.body
+		originalExchange, originalRoutingKey = transient.exchange, transient.routingKey
 	}
 	if props == nil {
 		props = &amqp.MessageProperties{}
 	}
-	props.Headers = addDeathHeader(props.Headers, source.Name, reason, time.Now())
+	props.Headers = addDeathHeader(props.Headers, source.Name, originalExchange, originalRoutingKey, reason, time.Now())
 	routingKey := originalRoutingKey
 	if source.dlxRoutingKey != "" {
 		routingKey = source.dlxRoutingKey
 	}
 
 	b.mu.RLock()
+	defer b.mu.RUnlock()
 	exchange := b.exchanges[source.dlx]
 	if exchange == nil {
-		b.mu.RUnlock()
 		return fmt.Errorf("dead-letter exchange %q not found", source.dlx)
 	}
 	targets := b.route(exchange, routingKey, props)
@@ -923,7 +1329,6 @@ func (b *Broker) deadLetter(source *Queue, rec *storage.IndexRecord, reason stri
 	for _, target := range targets {
 		targetQueues[target] = b.queues[target]
 	}
-	b.mu.RUnlock()
 	if len(targets) == 0 {
 		return fmt.Errorf("dead-letter exchange %q has no route for %q", source.dlx, routingKey)
 	}
@@ -932,6 +1337,11 @@ func (b *Broker) deadLetter(source *Queue, rec *storage.IndexRecord, reason stri
 			return fmt.Errorf("dead-letter target queue %q not found", target)
 		}
 	}
+	reservations, err := b.reservePublishCapacity(targets)
+	if err != nil {
+		return fmt.Errorf("dead-letter destination unavailable: %w", err)
+	}
+	defer releasePublishCapacity(reservations)
 
 	if rec.Seq != 0 {
 		clone := *persistentMessage
@@ -939,21 +1349,44 @@ func (b *Broker) deadLetter(source *Queue, rec *storage.IndexRecord, reason stri
 		clone.Headers = storage.Table(props.Headers)
 		clone.Exchange = source.dlx
 		clone.RoutingKey = routingKey
-		entries, err := b.store.DeadLetter(source.Name, rec.Seq, rec.MsgID, &clone, targets)
+		var durableTargets, transientTargets []string
+		for _, target := range targets {
+			if targetQueues[target].Durable {
+				durableTargets = append(durableTargets, target)
+			} else {
+				transientTargets = append(transientTargets, target)
+			}
+		}
+		var entries []storage.QueueEntry
+		var err error
+		if len(durableTargets) > 0 {
+			entries, err = b.store.DeadLetter(source.Name, rec.Seq, rec.MsgID, &clone, durableTargets)
+		} else {
+			err = b.store.Settle(source.Name, rec.Seq, rec.MsgID)
+		}
 		if err != nil {
 			return b.recordStorageFailure(err)
 		}
 		for _, entry := range entries {
 			target := targetQueues[entry.Queue]
-			target.mu.Lock()
-			target.ready = append(target.ready, entry.Index)
-			target.mu.Unlock()
+			commitPublishCapacity(reservations, entry.Queue, func() {
+				target.ready = append(target.ready, entry.Index)
+			})
 			b.addQueueMetric(entry.Queue, func(m *QueueMetrics) { m.Published++ })
+		}
+		if len(transientTargets) > 0 {
+			newID := b.msgID.Add(1)
+			for _, target := range transientTargets {
+				if err := b.enqueueReserved(target, source.dlx, routingKey, props, body, newID, reservations); err != nil {
+					return err
+				}
+				b.addQueueMetric(target, func(m *QueueMetrics) { m.Published++ })
+			}
 		}
 	} else {
 		newID := b.msgID.Add(1)
 		for _, target := range targets {
-			if err := b.enqueue(target, source.dlx, routingKey, props, body, newID); err != nil {
+			if err := b.enqueueReserved(target, source.dlx, routingKey, props, body, newID, reservations); err != nil {
 				return err
 			}
 			b.addQueueMetric(target, func(m *QueueMetrics) { m.Published++ })
@@ -964,6 +1397,7 @@ func (b *Broker) deadLetter(source *Queue, rec *storage.IndexRecord, reason stri
 	}
 	source.mu.Lock()
 	delete(source.delivered, entryKey(rec))
+	delete(source.deliveredAt, entryKey(rec))
 	source.mu.Unlock()
 	b.addQueueMetric(source.Name, func(m *QueueMetrics) { m.DeadLettered++ })
 	b.notifyDispatch()
@@ -1033,7 +1467,7 @@ func amqpHeaderValue(key string, value interface{}) interface{} {
 	}
 }
 
-func addDeathHeader(headers amqp.Table, queue, reason string, now time.Time) amqp.Table {
+func addDeathHeader(headers amqp.Table, queue, exchange, routingKey, reason string, now time.Time) amqp.Table {
 	updated := cloneHeaders(headers)
 	var existing []interface{}
 	if raw, ok := updated["x-death"].([]interface{}); ok {
@@ -1060,9 +1494,30 @@ func addDeathHeader(headers amqp.Table, queue, reason string, now time.Time) amq
 		}
 		kept = append(kept, table)
 	}
-	death := amqp.Table{"queue": queue, "reason": reason, "count": count, "time": amqp.Timestamp(now.Unix())}
+	death := amqp.Table{
+		"queue": queue, "exchange": exchange, "routing-keys": []interface{}{routingKey},
+		"reason": reason, "count": count, "time": amqp.Timestamp(now.Unix()),
+	}
 	updated["x-death"] = append([]interface{}{death}, kept...)
+	if _, ok := updated["x-first-death-queue"]; !ok {
+		updated["x-first-death-queue"] = queue
+		updated["x-first-death-reason"] = reason
+		updated["x-first-death-exchange"] = exchange
+	}
+	updated["x-last-death-queue"] = queue
+	updated["x-last-death-reason"] = reason
+	updated["x-last-death-exchange"] = exchange
 	return updated
+}
+
+func propertiesFromMessage(message *storage.MessageRecord) *amqp.MessageProperties {
+	return &amqp.MessageProperties{
+		ContentType: message.ContentType, ContentEncoding: message.ContentEncoding,
+		Headers: amqpHeaders(message.Headers), DeliveryMode: message.DeliveryMode,
+		Priority: message.Priority, CorrelationID: message.CorrelationID,
+		ReplyTo: message.ReplyTo, Expiration: message.Expiration, MessageID: message.MessageID,
+		Timestamp: message.Timestamp, Type: message.Type, UserID: message.UserID, AppID: message.AppID,
+	}
 }
 
 func numericInt64(value interface{}) (int64, bool) {
@@ -1092,6 +1547,12 @@ func (b *Broker) settle(queue string, seq, msgID uint64) error {
 			}
 			return msgID
 		}())
+		delete(q.deliveredAt, func() uint64 {
+			if seq != 0 {
+				return seq
+			}
+			return msgID
+		}())
 		if seq == 0 {
 			delete(q.transient, msgID)
 		}
@@ -1105,6 +1566,13 @@ func entryKey(rec *storage.IndexRecord) uint64 {
 		return rec.Seq
 	}
 	return rec.MsgID
+}
+
+func incrementDeliveries(deliveries uint32) uint32 {
+	if deliveries == math.MaxUint32 {
+		return deliveries
+	}
+	return deliveries + 1
 }
 
 // notifyDispatch triggers dispatch by the server loop.
@@ -1150,10 +1618,18 @@ func (b *Broker) ListQueues() []QueueInfo {
 				oldestAge = 0
 			}
 		}
+		oldestInFlightAge := float64(0)
+		for _, deliveredAt := range q.deliveredAt {
+			age := time.Since(deliveredAt).Seconds()
+			if age > oldestInFlightAge {
+				oldestInFlightAge = age
+			}
+		}
 		out = append(out, QueueInfo{
 			Name: q.Name, Ready: len(q.ready), InFlight: len(q.delivered), Consumers: len(q.consumers),
 			Durable: q.Durable, Exclusive: q.Exclusive, AutoDelete: q.AutoDelete,
-			OldestMessageAgeSeconds: oldestAge,
+			OldestMessageAgeSeconds: oldestAge, OldestInFlightAgeSeconds: oldestInFlightAge,
+			MaxLength: q.maxLength,
 		})
 		q.mu.Unlock()
 	}
@@ -1162,14 +1638,16 @@ func (b *Broker) ListQueues() []QueueInfo {
 
 // QueueInfo is a snapshot used by the management API.
 type QueueInfo struct {
-	Name                    string
-	Ready                   int
-	InFlight                int
-	Consumers               int
-	Durable                 bool
-	Exclusive               bool
-	AutoDelete              bool
-	OldestMessageAgeSeconds float64
+	Name                     string
+	Ready                    int
+	InFlight                 int
+	Consumers                int
+	Durable                  bool
+	Exclusive                bool
+	AutoDelete               bool
+	OldestMessageAgeSeconds  float64
+	OldestInFlightAgeSeconds float64
+	MaxLength                uint32
 }
 
 // QueueMetrics contains monotonic queue-scoped operational counters.
@@ -1234,18 +1712,21 @@ func (b *Broker) recordStorageFailure(err error) error {
 
 // ---- helpers ----
 
+func checkQueueOwner(queue *Queue, sessionID string) error {
+	if queue.Exclusive && queue.Owner != sessionID {
+		return ErrResourceLocked
+	}
+	return nil
+}
+
 func (b *Broker) newQueue(name string, durable, exclusive, autoDelete bool, args amqp.Table) *Queue {
 	q := &Queue{
 		Name: name, Durable: durable, Exclusive: exclusive, AutoDelete: autoDelete,
 		Arguments: args, delivered: make(map[uint64]*storage.IndexRecord),
-		redelivered: make(map[uint64]bool), lastActive: time.Now(),
+		deliveredAt: make(map[uint64]time.Time), redelivered: make(map[uint64]bool),
+		lastActive: time.Now(),
 	}
 	if args != nil {
-		if v, ok := args["x-message-ttl"]; ok {
-			if ms, ok := toInt64(v); ok {
-				q.messageTTL = time.Duration(ms) * time.Millisecond
-			}
-		}
 		if v, ok := args["x-dead-letter-exchange"]; ok {
 			if s, ok := v.(string); ok {
 				q.dlx, q.dlxSet = s, true
@@ -1256,13 +1737,16 @@ func (b *Broker) newQueue(name string, durable, exclusive, autoDelete bool, args
 		}
 		if v, ok := args["x-delivery-limit"]; ok {
 			if n, ok := toInt(v); ok {
-				q.deliveryLimit = uint8(n)
+				q.deliveryLimit = uint32(n)
 			}
 		}
-		if v, ok := args["x-max-priority"]; ok {
+		if v, ok := args["x-max-length"]; ok {
 			if n, ok := toInt(v); ok {
-				q.maxPriority = n
+				q.maxLength = uint32(n)
 			}
+		}
+		if v, ok := args["x-overflow"]; ok {
+			q.overflow, _ = v.(string)
 		}
 	}
 	return q
@@ -1288,19 +1772,46 @@ func validateQueueArgs(args amqp.Table) error {
 			return fmt.Errorf("%w: x-delivery-limit must be between 1 and 255", ErrPreconditionFailed)
 		}
 	}
+	if value, ok := args["x-max-length"]; ok {
+		n, valid := toInt(value)
+		if !valid || n < 1 || n > 10_000_000 {
+			return fmt.Errorf("%w: x-max-length must be between 1 and 10000000", ErrPreconditionFailed)
+		}
+		if _, hasOverflow := args["x-overflow"]; !hasOverflow {
+			return fmt.Errorf("%w: x-max-length requires x-overflow=reject-publish", ErrPreconditionFailed)
+		}
+	}
+	if value, ok := args["x-overflow"]; ok {
+		overflow, valid := value.(string)
+		if !valid || overflow != "reject-publish" {
+			return fmt.Errorf("%w: x-overflow must be reject-publish", ErrPreconditionFailed)
+		}
+		if _, hasLimit := args["x-max-length"]; !hasLimit {
+			return fmt.Errorf("%w: x-overflow requires x-max-length", ErrPreconditionFailed)
+		}
+	}
+	allowed := map[string]bool{
+		"x-dead-letter-exchange": true, "x-dead-letter-routing-key": true,
+		"x-delivery-limit": true, "x-max-length": true, "x-overflow": true,
+	}
+	for name := range args {
+		if strings.HasPrefix(name, "x-") && !allowed[name] {
+			return fmt.Errorf("%w: %s is not supported", ErrPreconditionFailed, name)
+		}
+	}
+	if _, err := amqp.EncodeTableStrict(args); err != nil {
+		return fmt.Errorf("%w: invalid queue arguments: %v", ErrPreconditionFailed, err)
+	}
 	return nil
 }
 
 func equalArgs(a, b amqp.Table) bool {
-	if len(a) != len(b) {
+	encodedA, err := amqp.EncodeTableStrict(a)
+	if err != nil {
 		return false
 	}
-	for k, v := range a {
-		if fmt.Sprintf("%v", b[k]) != fmt.Sprintf("%v", v) {
-			return false
-		}
-	}
-	return true
+	encodedB, err := amqp.EncodeTableStrict(b)
+	return err == nil && string(encodedA) == string(encodedB)
 }
 
 func topicMatch(pattern, key string) bool {
@@ -1404,8 +1915,10 @@ func toInt(v interface{}) (int, bool) {
 	return int(n), ok
 }
 
-var nameCounter atomic.Uint64
-
-func generateName() string {
-	return fmt.Sprintf("amq.gen-%d", nameCounter.Add(1))
+func generateName() (string, error) {
+	random := make([]byte, 16)
+	if _, err := rand.Read(random); err != nil {
+		return "", fmt.Errorf("generate queue name: %w", err)
+	}
+	return "amq.gen-" + base64.RawURLEncoding.EncodeToString(random), nil
 }

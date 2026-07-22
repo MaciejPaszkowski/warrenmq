@@ -2,7 +2,7 @@ groups:
   - name: warrenmq
     rules:
       - alert: WarrenMQUnexpectedConsumerCount
-        expr: warrenmq_queue_consumers{queue="tasks"} != 1
+        expr: (warrenmq_queue_consumers{queue="tasks"} != 1) or absent(warrenmq_queue_consumers{queue="tasks"})
         for: 2m
         labels:
           severity: critical
@@ -16,12 +16,68 @@ groups:
         annotations:
           summary: The oldest task is older than the five-minute SLA
       - alert: WarrenMQDeadLetterQueueNotEmpty
-        expr: warrenmq_queue_ready{queue="tasks.failed"} > 0
+        expr: (warrenmq_queue_ready{queue="tasks.failed"} > 0) or absent(warrenmq_queue_ready{queue="tasks.failed"})
         for: 1m
         labels:
           severity: critical
         annotations:
-          summary: The task dead-letter queue is not empty
+          summary: The task dead-letter queue is not empty or is missing
+      - alert: WarrenMQBacklogHigh
+        expr: warrenmq_queue_ready{queue="tasks"} > 8000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: The tasks queue is above 80 percent of its configured capacity
+      - alert: WarrenMQBacklogCritical
+        expr: warrenmq_queue_ready{queue="tasks"} > 9500
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: The tasks queue is close to rejecting publications
+      - alert: WarrenMQStaleInFlightTask
+        expr: warrenmq_queue_oldest_inflight_age_seconds{queue="tasks"} > 330
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: A task has remained in flight beyond its execution time limit
+      - alert: WarrenMQOutboxUnavailable
+        expr: absent(warrenmq_outbox_oldest_pending_age_seconds)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Outbox metrics are unavailable
+      - alert: WarrenMQOutboxPublishStalled
+        expr: warrenmq_outbox_oldest_pending_age_seconds > 120
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: A confirmed application submission has not reached the broker
+      - alert: WarrenMQTaskExecutionStalled
+        expr: warrenmq_task_oldest_status_age_seconds{status=~"published|running|retrying"} > 600
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: An application task has remained in a non-final state for ten minutes
+      - alert: WarrenMQTaskFailed
+        expr: warrenmq_task_status{status="failed"} > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: At least one application task reached a final failure state
+      - alert: WarrenMQFailureArchiveNotEmpty
+        expr: warrenmq_task_failure_archive_entries > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: The application failure archive contains dead-lettered tasks
       - alert: WarrenMQStorageFailure
         expr: increase(warrenmq_storage_failures_total[5m]) > 0
         labels:
@@ -36,7 +92,7 @@ groups:
         annotations:
           summary: Less than 20 percent of the broker filesystem is free
       - alert: WarrenMQNotReady
-        expr: probe_success{job="warrenmq-readiness"} == 0
+        expr: (probe_success{job="warrenmq-readiness"} != 1) or absent(probe_success{job="warrenmq-readiness"})
         for: 1m
         labels:
           severity: critical

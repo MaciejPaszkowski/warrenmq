@@ -142,6 +142,19 @@ func EncodeBasicGetOk(deliveryTag uint64, redelivered bool, exchange, routingKey
 	return w.Bytes()
 }
 
+// EncodeBasicGet builds the Basic.Get method args.
+func EncodeBasicGet(queue string, noAck bool) []byte {
+	w := NewWriter()
+	w.WriteUint16(0)
+	w.WriteShortStr(queue)
+	bits := byte(0)
+	if noAck {
+		bits = 1
+	}
+	w.WriteUint8(bits)
+	return w.Bytes()
+}
+
 // EncodeBasicGetEmpty builds the Basic.GetEmpty method args.
 func EncodeBasicGetEmpty(reserved string) []byte {
 	w := NewWriter()
@@ -167,3 +180,59 @@ func EncodeBasicRecoverOk() []byte { return nil }
 
 // EncodeConfirmSelectOk builds the Confirm.SelectOk method args.
 func EncodeConfirmSelectOk() []byte { return nil }
+
+// EncodeConnectionStartOk builds the Connection.StartOk method args.
+func EncodeConnectionStartOk(clientProperties Table, mechanism string, response []byte, locale string) []byte {
+	w := NewWriter()
+	w.WriteTable(clientProperties)
+	w.WriteShortStr(mechanism)
+	w.WriteLongStr(response)
+	w.WriteShortStr(locale)
+	return w.Bytes()
+}
+
+// EncodeConnectionTuneOk builds the Connection.TuneOk method args.
+func EncodeConnectionTuneOk(channelMax uint16, frameMax uint32, heartbeat uint16) []byte {
+	w := NewWriter()
+	w.WriteUint16(channelMax)
+	w.WriteUint32(frameMax)
+	w.WriteUint16(heartbeat)
+	return w.Bytes()
+}
+
+// EncodeConnectionOpen builds the Connection.Open method args.
+func EncodeConnectionOpen(vhost, reserved string, insist bool) []byte {
+	w := NewWriter()
+	w.WriteShortStr(vhost)
+	w.WriteShortStr(reserved)
+	bits := byte(0)
+	if insist {
+		bits |= 1 << 0
+	}
+	w.WriteUint8(bits)
+	return w.Bytes()
+}
+
+// EncodeChannelOpen builds the Channel.Open method args.
+func EncodeChannelOpen(reserved string) []byte {
+	w := NewWriter()
+	w.WriteShortStr(reserved)
+	return w.Bytes()
+}
+
+// EncodeBasicPublish builds the Basic.Publish method args.
+func EncodeBasicPublish(ticket uint16, exchange, routingKey string, mandatory, immediate bool) []byte {
+	w := NewWriter()
+	w.WriteUint16(ticket)
+	w.WriteShortStr(exchange)
+	w.WriteShortStr(routingKey)
+	bits := byte(0)
+	if mandatory {
+		bits |= 1 << 0
+	}
+	if immediate {
+		bits |= 1 << 1
+	}
+	w.WriteUint8(bits)
+	return w.Bytes()
+}

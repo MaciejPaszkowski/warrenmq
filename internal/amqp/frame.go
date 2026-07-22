@@ -15,8 +15,13 @@ type Frame struct {
 	Payload []byte
 }
 
-// ReadFrame reads a single AMQP frame from r.
-func ReadFrame(r io.Reader) (*Frame, error) {
+// ErrFrameTooLarge is returned when a frame payload size exceeds the configured maximum frame size.
+var ErrFrameTooLarge = errors.New("amqp: frame payload exceeds maximum frame size")
+
+// ReadFrame reads a single AMQP frame from r. AMQP frame_max includes the
+// seven-byte frame header and the trailing frame-end octet, so the maximum
+// payload is frame_max minus eight bytes.
+func ReadFrame(r io.Reader, maxFrame ...uint32) (*Frame, error) {
 	header := make([]byte, 7)
 	if _, err := io.ReadFull(r, header); err != nil {
 		return nil, err
@@ -26,6 +31,17 @@ func ReadFrame(r io.Reader) (*Frame, error) {
 		Channel: binary.BigEndian.Uint16(header[1:3]),
 	}
 	size := binary.BigEndian.Uint32(header[3:7])
+	limit := uint32(math.MaxUint32)
+	if len(maxFrame) > 0 && maxFrame[0] > 0 {
+		if maxFrame[0] <= 8 {
+			limit = 0
+		} else {
+			limit = maxFrame[0] - 8
+		}
+	}
+	if size > limit {
+		return nil, fmt.Errorf("%w: declared %d bytes, max allowed %d", ErrFrameTooLarge, size, limit)
+	}
 	if size > 0 {
 		f.Payload = make([]byte, size)
 		if _, err := io.ReadFull(r, f.Payload); err != nil {
@@ -281,7 +297,10 @@ func (r *Reader) ReadBits(n int) ([]bool, error) {
 		if i%8 == 0 {
 			b, err := r.ReadByte()
 			if err != nil {
-				return nil, err
+				// Preserve the requested length even on malformed input. Method
+				// decoders assign named fields before returning the read error, so
+				// a nil or short result would turn a protocol error into a panic.
+				return out, err
 			}
 			// fill the next up-to-8 bits from this byte, LSB first
 			for j := 0; j < 8 && i+j < n; j++ {

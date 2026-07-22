@@ -13,22 +13,30 @@ import (
 	"time"
 
 	"github.com/maciej/warrenmq/internal/broker"
+	"github.com/maciej/warrenmq/internal/readiness"
 	"github.com/maciej/warrenmq/internal/storage"
+	versionpkg "github.com/maciej/warrenmq/internal/version"
 )
 
 // Server exposes the management HTTP API.
 type Server struct {
-	b        *broker.Broker
-	store    *storage.Store
-	username string
-	password string
+	b         *broker.Broker
+	store     *storage.Store
+	username  string
+	password  string
+	readiness *readiness.State
 	*http.Server
 }
 
 // New creates the management server.
 func New(addr string, b *broker.Broker, store *storage.Store, username, password string) *Server {
+	return NewWithReadiness(addr, b, store, username, password, nil)
+}
+
+// NewWithReadiness creates the management server with runtime readiness tracking.
+func NewWithReadiness(addr string, b *broker.Broker, store *storage.Store, username, password string, state *readiness.State) *Server {
 	mux := http.NewServeMux()
-	s := &Server{b: b, store: store, username: username, password: password}
+	s := &Server{b: b, store: store, username: username, password: password, readiness: state}
 	s.Server = &http.Server{
 		Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second,
@@ -50,6 +58,21 @@ func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, http.MethodGet)
 		return
 	}
+	if s.readiness != nil {
+		snapshot := s.readiness.Snapshot()
+		status := http.StatusOK
+		statusText := "ready"
+		if !snapshot.Ready() {
+			status = http.StatusServiceUnavailable
+			statusText = "not_ready"
+		}
+		writeJSON(w, status, map[string]interface{}{
+			"status":         statusText,
+			"schema_version": versionpkg.Schema,
+			"checks":         snapshot,
+		})
+		return
+	}
 	version, err := s.store.Version()
 	if err != nil {
 		s.b.RecordStorageFailure()
@@ -57,7 +80,7 @@ func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info, err := os.Stat(s.store.Path())
-	if err != nil || !info.IsDir() || version != "0.3.0" {
+	if err != nil || !info.IsDir() || version != versionpkg.Schema {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not_ready", "schema_version": version})
 		return
 	}
@@ -85,7 +108,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"product":        "warrenmq",
-		"version":        "0.3.0",
+		"version":        versionpkg.Product,
 		"queue_count":    len(qs),
 		"ready_messages": ready,
 	})
@@ -212,6 +235,8 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 		{"warrenmq_queue_inflight", "In-flight messages in a queue.", func(q broker.QueueInfo) interface{} { return q.InFlight }},
 		{"warrenmq_queue_consumers", "Active consumers on a queue.", func(q broker.QueueInfo) interface{} { return q.Consumers }},
 		{"warrenmq_queue_oldest_message_age_seconds", "Age of the oldest ready message in seconds.", func(q broker.QueueInfo) interface{} { return q.OldestMessageAgeSeconds }},
+		{"warrenmq_queue_oldest_inflight_age_seconds", "Age of the oldest in-flight delivery in seconds.", func(q broker.QueueInfo) interface{} { return q.OldestInFlightAgeSeconds }},
+		{"warrenmq_queue_max_length", "Configured ready-message capacity; zero means unlimited.", func(q broker.QueueInfo) interface{} { return q.MaxLength }},
 	}
 	for _, gauge := range queueGauges {
 		metricHelp(w, gauge.name, gauge.help, "gauge")

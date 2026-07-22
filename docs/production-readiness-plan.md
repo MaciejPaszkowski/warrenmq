@@ -15,7 +15,8 @@ Required guarantees:
 - the AMQP and management listeners are not exposed to an untrusted network;
 - backup restoration and upgrade rollback are rehearsed, not only documented.
 
-The Flask application must return a task identifier after enqueueing. If an HTTP
+The Flask application must commit a task submission to a transactional outbox
+and return its identifier with `202 Accepted`. If an HTTP
 request must wait for a task result, result storage remains an application concern
 and must not rely on the broker as the source of truth.
 
@@ -33,7 +34,11 @@ Recommended Celery settings:
 worker_concurrency = 1
 worker_prefetch_multiplier = 1
 task_acks_late = True
+task_acks_on_failure_or_timeout = False
 task_reject_on_worker_lost = True
+task_soft_time_limit = 270
+task_time_limit = 300
+worker_enable_remote_control = False
 task_serializer = "json"
 accept_content = ["json"]
 ```
@@ -55,7 +60,8 @@ Acceptance criteria:
 
 - killing the worker after the business commit but before ACK may cause a duplicate,
   but the business effect occurs only once;
-- Flask reports enqueue success only after publisher confirmation;
+- Flask reports success only after committing the outbox row; an independent
+  publisher marks it published only after publisher confirmation;
 - a worker never has more than one unacknowledged task.
 
 ### Phase 2: implement bounded retries and dead-lettering

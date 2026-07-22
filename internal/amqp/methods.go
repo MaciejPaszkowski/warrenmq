@@ -54,6 +54,12 @@ type ConnectionClose struct {
 func (m *ConnectionClose) ClassID() uint16  { return ClassConnection }
 func (m *ConnectionClose) MethodID() uint16 { return MConnectionClose }
 
+// MConnectionCloseOk decoded.
+type ConnectionCloseOk struct{}
+
+func (m *ConnectionCloseOk) ClassID() uint16  { return ClassConnection }
+func (m *ConnectionCloseOk) MethodID() uint16 { return MConnectionCloseOk }
+
 // MChannelOpen decoded.
 type ChannelOpen struct {
 	Reserved1 string
@@ -73,17 +79,23 @@ type ChannelClose struct {
 func (m *ChannelClose) ClassID() uint16  { return ClassChannel }
 func (m *ChannelClose) MethodID() uint16 { return MChannelClose }
 
+// MChannelCloseOk decoded.
+type ChannelCloseOk struct{}
+
+func (m *ChannelCloseOk) ClassID() uint16  { return ClassChannel }
+func (m *ChannelCloseOk) MethodID() uint16 { return MChannelCloseOk }
+
 // MExchangeDeclare decoded.
 type ExchangeDeclare struct {
-	Reserved1 uint16
-	Exchange    string
-	Type        string
-	Passive     bool
-	Durable     bool
-	AutoDelete  bool
-	Internal    bool
-	NoWait      bool
-	Arguments   Table
+	Reserved1  uint16
+	Exchange   string
+	Type       string
+	Passive    bool
+	Durable    bool
+	AutoDelete bool
+	Internal   bool
+	NoWait     bool
+	Arguments  Table
 }
 
 func (m *ExchangeDeclare) ClassID() uint16  { return ClassExchange }
@@ -92,9 +104,9 @@ func (m *ExchangeDeclare) MethodID() uint16 { return MExchangeDeclare }
 // MExchangeDelete decoded.
 type ExchangeDelete struct {
 	Reserved1 uint16
-	Exchange    string
-	IfUnused    bool
-	NoWait      bool
+	Exchange  string
+	IfUnused  bool
+	NoWait    bool
 }
 
 func (m *ExchangeDelete) ClassID() uint16  { return ClassExchange }
@@ -102,12 +114,12 @@ func (m *ExchangeDelete) MethodID() uint16 { return MExchangeDelete }
 
 // MExchangeBind decoded.
 type ExchangeBind struct {
-	Reserved1 uint16
-	Destination   string
-	Source        string
-	RoutingKey    string
-	NoWait        bool
-	Arguments     Table
+	Reserved1   uint16
+	Destination string
+	Source      string
+	RoutingKey  string
+	NoWait      bool
+	Arguments   Table
 }
 
 func (m *ExchangeBind) ClassID() uint16  { return ClassExchange }
@@ -115,7 +127,7 @@ func (m *ExchangeBind) MethodID() uint16 { return MExchangeBind }
 
 // ExchangeUnbind decoded, same shape as ExchangeBind but distinct method id.
 type ExchangeUnbind struct {
-	Reserved1 uint16
+	Reserved1   uint16
 	Destination string
 	Source      string
 	RoutingKey  string
@@ -128,11 +140,11 @@ func (m *ExchangeUnbind) MethodID() uint16 { return MExchangeUnbind }
 
 // MQueueDeclare decoded.
 type QueueDeclare struct {
-	Reserved1 uint16
+	Reserved1  uint16
 	Queue      string
 	Passive    bool
 	Durable    bool
-	Exclusive   bool
+	Exclusive  bool
 	AutoDelete bool
 	NoWait     bool
 	Arguments  Table
@@ -143,7 +155,7 @@ func (m *QueueDeclare) MethodID() uint16 { return MQueueDeclare }
 
 // MQueueBind decoded.
 type QueueBind struct {
-	Reserved1 uint16
+	Reserved1  uint16
 	Queue      string
 	Exchange   string
 	RoutingKey string
@@ -156,7 +168,7 @@ func (m *QueueBind) MethodID() uint16 { return MQueueBind }
 
 // MQueueUnbind decoded, same shape as MQueueBind but no no-wait.
 type QueueUnbind struct {
-	Reserved1 uint16
+	Reserved1  uint16
 	Queue      string
 	Exchange   string
 	RoutingKey string
@@ -200,14 +212,14 @@ func (m *BasicQos) MethodID() uint16 { return MBasicQos }
 
 // MBasicConsume decoded.
 type BasicConsume struct {
-	Reserved1 uint16
-	Queue     string
+	Reserved1   uint16
+	Queue       string
 	ConsumerTag string
-	NoLocal    bool
-	NoAck      bool
-	Exclusive  bool
-	NoWait     bool
-	Arguments  Table
+	NoLocal     bool
+	NoAck       bool
+	Exclusive   bool
+	NoWait      bool
+	Arguments   Table
 }
 
 func (m *BasicConsume) ClassID() uint16  { return ClassBasic }
@@ -224,7 +236,7 @@ func (m *BasicCancel) MethodID() uint16 { return MBasicCancel }
 
 // MBasicPublish decoded.
 type BasicPublish struct {
-	Reserved1 uint16
+	Reserved1  uint16
 	Exchange   string
 	RoutingKey string
 	Mandatory  bool
@@ -247,7 +259,7 @@ func (m *BasicGet) MethodID() uint16 { return MBasicGet }
 // MBasicAck decoded.
 type BasicAck struct {
 	DeliveryTag uint64
-	Multiple     bool
+	Multiple    bool
 }
 
 func (m *BasicAck) ClassID() uint16  { return ClassBasic }
@@ -363,6 +375,9 @@ func decodeMethodArgs(classID, methodID uint16, args []byte) (Method, error) {
 		}
 		return m, nil
 
+	case ClassConnection<<16 | MConnectionCloseOk:
+		return &ConnectionCloseOk{}, nil
+
 	case ClassChannel<<16 | MChannelOpen:
 		m := &ChannelOpen{}
 		if err := readFields(r,
@@ -383,6 +398,9 @@ func decodeMethodArgs(classID, methodID uint16, args []byte) (Method, error) {
 			return nil, err
 		}
 		return m, nil
+
+	case ClassChannel<<16 | MChannelCloseOk:
+		return &ChannelCloseOk{}, nil
 
 	case ClassExchange<<16 | MExchangeDeclare:
 		m := &ExchangeDeclare{}

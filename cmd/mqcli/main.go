@@ -39,6 +39,8 @@ func main() {
 	}
 	cmd, args := args[0], args[1:]
 	switch cmd {
+	case "health":
+		c.health()
 	case "status":
 		c.overview()
 	case "queue", "queues":
@@ -98,6 +100,7 @@ func usage() {
 	fmt.Print(`mqcli - warrenmq management CLI
 
 Commands:
+  health                 require the broker readiness endpoint to return 200
   status                 show broker overview
   queue list             list queues
   queue purge <name>     purge messages from a queue
@@ -122,7 +125,14 @@ func (c cli) get(path string) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("management API returned %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+	return body, nil
 }
 
 func (c cli) do(req *http.Request) (*http.Response, error) {
@@ -137,6 +147,14 @@ func (c cli) overview() {
 		os.Exit(1)
 	}
 	printJSON(b)
+}
+
+func (c cli) health() {
+	if _, err := c.get("/readyz"); err != nil {
+		fmt.Fprintln(os.Stderr, "not ready:", err)
+		os.Exit(1)
+	}
+	fmt.Println("ready")
 }
 
 func (c cli) listQueues() {

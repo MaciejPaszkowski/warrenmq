@@ -1,5 +1,7 @@
 package amqp
 
+import "errors"
+
 // Table is an AMQP field table (ordered-ish map[string]interface{}).
 type Table map[string]interface{}
 
@@ -149,8 +151,12 @@ func DecodeHeader(payload []byte) (classID uint16, bodySize uint64, props *Messa
 	if err != nil {
 		return 0, 0, nil, err
 	}
-	if _, err = r.ReadUint16(); err != nil { // weight
+	weight, err := r.ReadUint16()
+	if err != nil {
 		return 0, 0, nil, err
+	}
+	if weight != 0 {
+		return 0, 0, nil, errors.New("amqp: non-zero weight in content header")
 	}
 	bodySize, err = r.ReadUint64()
 	if err != nil {

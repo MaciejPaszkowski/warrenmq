@@ -10,7 +10,9 @@ import (
 
 	"github.com/maciej/warrenmq/internal/amqp"
 	"github.com/maciej/warrenmq/internal/broker"
+	"github.com/maciej/warrenmq/internal/readiness"
 	"github.com/maciej/warrenmq/internal/storage"
+	versionpkg "github.com/maciej/warrenmq/internal/version"
 )
 
 func newTestAPI(t *testing.T) (*Server, *broker.Broker) {
@@ -38,17 +40,45 @@ func TestReadinessChecksStorageSchema(t *testing.T) {
 	if res.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", res.Code, res.Body.String())
 	}
-	if !strings.Contains(res.Body.String(), `"schema_version":"0.3.0"`) {
+	if !strings.Contains(res.Body.String(), `"schema_version":"`+versionpkg.Schema+`"`) {
 		t.Fatalf("body = %s", res.Body.String())
+	}
+}
+
+func TestRuntimeReadinessReportsStartupAndShutdownState(t *testing.T) {
+	server, b := newTestAPI(t)
+	state := readiness.New()
+	server = NewWithReadiness("127.0.0.1:0", b, server.store, "admin", "secret", state)
+	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	res := httptest.NewRecorder()
+	server.Handler.ServeHTTP(res, req)
+	if res.Code != http.StatusServiceUnavailable {
+		t.Fatalf("startup status = %d; want 503", res.Code)
+	}
+	state.MarkSchema(true)
+	state.MarkRecovery(true)
+	state.MarkStorage(nil)
+	state.MarkListener(true)
+	res = httptest.NewRecorder()
+	server.Handler.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("ready status = %d, body = %s", res.Code, res.Body.String())
+	}
+	state.MarkShutdown()
+	res = httptest.NewRecorder()
+	server.Handler.ServeHTTP(res, req)
+	if res.Code != http.StatusServiceUnavailable {
+		t.Fatalf("shutdown status = %d; want 503", res.Code)
 	}
 }
 
 func TestMetricsExposeQueueAndOperationalSeries(t *testing.T) {
 	server, b := newTestAPI(t)
-	if _, err := b.DeclareQueue("tasks", false, true, false, false, nil); err != nil {
+	args := amqp.Table{"x-max-length": int32(10000), "x-overflow": "reject-publish"}
+	if _, err := b.DeclareQueue("tasks", false, true, false, false, args); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Publish("", "tasks", &amqp.MessageProperties{DeliveryMode: amqp.DeliveryPersistent}, []byte("job")); err != nil {
+	if _, err := b.Publish("", "tasks", &amqp.MessageProperties{DeliveryMode: amqp.DeliveryPersistent}, []byte("job")); err != nil {
 		t.Fatal(err)
 	}
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
@@ -61,6 +91,8 @@ func TestMetricsExposeQueueAndOperationalSeries(t *testing.T) {
 	for _, expected := range []string{
 		`warrenmq_queue_ready{queue="tasks"} 1`,
 		`warrenmq_queue_published_total{queue="tasks"} 1`,
+		`warrenmq_queue_max_length{queue="tasks"} 10000`,
+		`warrenmq_queue_oldest_inflight_age_seconds{queue="tasks"} 0`,
 		"warrenmq_process_start_time_seconds",
 		"warrenmq_storage_free_ratio",
 		"warrenmq_auth_failures_total",
@@ -94,7 +126,7 @@ func TestGetCannotPurgeQueue(t *testing.T) {
 	if _, err := b.DeclareQueue("jobs", false, true, false, false, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Publish("", "jobs", &amqp.MessageProperties{DeliveryMode: amqp.DeliveryPersistent}, []byte("job")); err != nil {
+	if _, err := b.Publish("", "jobs", &amqp.MessageProperties{DeliveryMode: amqp.DeliveryPersistent}, []byte("job")); err != nil {
 		t.Fatal(err)
 	}
 	req := httptest.NewRequest(http.MethodGet, "/api/queues/jobs/purge", nil)

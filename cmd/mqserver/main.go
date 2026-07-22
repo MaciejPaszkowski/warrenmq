@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -16,6 +17,7 @@ import (
 	"github.com/maciej/warrenmq/internal/config"
 	"github.com/maciej/warrenmq/internal/connection"
 	"github.com/maciej/warrenmq/internal/logging"
+	"github.com/maciej/warrenmq/internal/readiness"
 	"github.com/maciej/warrenmq/internal/server"
 	"github.com/maciej/warrenmq/internal/storage"
 )
@@ -39,6 +41,8 @@ func main() {
 	}
 
 	log := logging.New(cfg.Logging.Level, cfg.Logging.Format)
+	readyState := readiness.New()
+	defer readyState.MarkShutdown()
 
 	if err := os.MkdirAll(cfg.Storage.Path, 0o755); err != nil {
 		log.Error("storage dir failed", "err", err)
@@ -54,12 +58,14 @@ func main() {
 		log.Error("storage schema check failed", "err", err)
 		os.Exit(1)
 	}
+	readyState.MarkSchema(true)
 
 	b := broker.New(store, log)
 	if err := b.Recover(); err != nil {
 		log.Error("recover failed", "err", err)
 		os.Exit(1)
 	}
+	readyState.MarkRecovery(true)
 	// ensure default exchange exists
 	_ = b.DeclareExchange("", "direct", false, false, false, false, nil)
 
@@ -71,29 +77,69 @@ func main() {
 	go func() {
 		s := <-sigc
 		log.Info("signal received, shutting down", "signal", s)
+		readyState.MarkShutdown()
 		cancel()
 	}()
 
-	srv := server.New(cfg.Server.AMQPAddr, b, cfg.Server.MaxFrameSize, cfg.Server.Heartbeat, connection.AuthConfig{
+	probeStorage := func() {
+		err := store.HealthProbe()
+		readyState.MarkStorage(err)
+		if err != nil {
+			b.RecordStorageFailure()
+			log.Error("storage health probe failed", "err", err)
+		}
+	}
+	probeStorage()
+	probeDone := make(chan struct{})
+	go func() {
+		defer close(probeDone)
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				probeStorage()
+			}
+		}
+	}()
+
+	srv := server.New(cfg.Server.AMQPAddr, b, cfg.Server.MaxFrameSize, cfg.Server.MaxMessageSize, cfg.Server.Heartbeat, connection.AuthConfig{
 		Username: cfg.Server.Username,
 		Password: cfg.Server.Password,
 		Vhost:    cfg.Server.Vhost,
 	}, log)
-	mgmt := api.New(cfg.Management.Addr, b, store, cfg.Management.Username, cfg.Management.Password)
+	srv.SetReadiness(readyState)
+	mgmt := api.NewWithReadiness(cfg.Management.Addr, b, store, cfg.Management.Username, cfg.Management.Password, readyState)
+	managementListener, err := net.Listen("tcp", cfg.Management.Addr)
+	if err != nil {
+		readyState.MarkShutdown()
+		log.Error("management listen failed", "err", err)
+		os.Exit(1)
+	}
 
 	go func() {
 		log.Info("management API listening", "addr", cfg.Management.Addr)
-		if err := mgmt.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := mgmt.Serve(managementListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			readyState.MarkShutdown()
 			log.Error("management server stopped", "err", err)
+			cancel()
 		}
 	}()
 
-	if err := srv.ListenAndServe(ctx); err != nil {
-		log.Error("server stopped", "err", err)
-		os.Exit(1)
+	serverErr := srv.ListenAndServe(ctx)
+	cancel()
+	<-probeDone
+	if serverErr != nil {
+		readyState.MarkShutdown()
+		log.Error("server stopped", "err", serverErr)
 	}
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	_ = mgmt.Shutdown(shutdownCtx)
-	_ = time.Second
+	if serverErr != nil {
+		_ = store.Close()
+		os.Exit(1)
+	}
 }

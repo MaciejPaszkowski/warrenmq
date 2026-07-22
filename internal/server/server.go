@@ -12,27 +12,43 @@ import (
 
 	"github.com/maciej/warrenmq/internal/broker"
 	"github.com/maciej/warrenmq/internal/connection"
+	"github.com/maciej/warrenmq/internal/readiness"
 )
 
 // Server is the AMQP TCP server.
 type Server struct {
-	addr      string
-	maxFrame  uint32
-	heartbeat time.Duration
-	auth      connection.AuthConfig
-	broker    *broker.Broker
-	log       *slog.Logger
+	addr           string
+	maxFrame       uint32
+	maxMessageSize uint32
+	heartbeat      time.Duration
+	auth           connection.AuthConfig
+	broker         *broker.Broker
+	log            *slog.Logger
+	readiness      *readiness.State
 
-	ln     net.Listener
-	closed bool
-	mu     sync.Mutex
-	conns  sync.WaitGroup
+	ln          net.Listener
+	closed      bool
+	mu          sync.Mutex
+	conns       sync.WaitGroup
+	activeConns map[net.Conn]struct{}
+}
+
+// SetReadiness connects listener lifecycle events to the readiness state.
+func (s *Server) SetReadiness(state *readiness.State) {
+	s.readiness = state
 }
 
 // New creates a server bound to addr.
-func New(addr string, b *broker.Broker, maxFrame uint32, heartbeat time.Duration, auth connection.AuthConfig, log *slog.Logger) *Server {
+func New(addr string, b *broker.Broker, maxFrame, maxMessageSize uint32, heartbeat time.Duration, auth connection.AuthConfig, log *slog.Logger) *Server {
 	return &Server{
-		addr: addr, broker: b, maxFrame: maxFrame, heartbeat: heartbeat, auth: auth, log: log,
+		addr:           addr,
+		broker:         b,
+		maxFrame:       maxFrame,
+		maxMessageSize: maxMessageSize,
+		heartbeat:      heartbeat,
+		auth:           auth,
+		log:            log,
+		activeConns:    make(map[net.Conn]struct{}),
 	}
 }
 
@@ -46,6 +62,10 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	s.mu.Lock()
 	s.ln = ln
 	s.mu.Unlock()
+	if s.readiness != nil {
+		s.readiness.MarkListener(true)
+		defer s.readiness.MarkListener(false)
+	}
 	s.log.Info("AMQP listening", "addr", s.addr)
 
 	// background dispatcher: tries to drain ready queues when notified
@@ -64,12 +84,24 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 			if s.isClosed() {
 				return nil
 			}
-			s.log.Error("accept failed", "err", err)
-			continue
+			if netErr, ok := err.(net.Error); ok && netErr.Temporary() {
+				s.log.Warn("temporary accept failure", "err", err)
+				continue
+			}
+			return fmt.Errorf("accept: %w", err)
 		}
 		s.conns.Add(1)
+		s.mu.Lock()
+		s.activeConns[c] = struct{}{}
+		s.mu.Unlock()
+
 		go func(conn net.Conn) {
-			defer s.conns.Done()
+			defer func() {
+				s.mu.Lock()
+				delete(s.activeConns, conn)
+				s.mu.Unlock()
+				s.conns.Done()
+			}()
 			defer func() {
 				if r := recover(); r != nil {
 					s.log.Error("connection panic", "err", r)
@@ -77,7 +109,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 			}()
 			remote := conn.RemoteAddr().String()
 			s.log.Info("connection accepted", "remote", remote)
-			err := connection.Handle(conn, s.broker, s.maxFrame, s.heartbeat, s.auth, s.log)
+			err := connection.Handle(conn, s.broker, s.maxFrame, s.maxMessageSize, s.heartbeat, s.auth, s.log)
 			if err != nil {
 				s.log.Debug("connection ended", "remote", remote, "err", err)
 			}
@@ -103,7 +135,7 @@ func (s *Server) dispatchLoop(ctx context.Context) {
 	}
 }
 
-// Close stops accepting connections and shuts down the listener.
+// Close stops accepting connections and shuts down the listener and active sockets.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -111,11 +143,14 @@ func (s *Server) Close() error {
 		return nil
 	}
 	s.closed = true
-	s.mu.Unlock()
 	var err error
 	if s.ln != nil {
 		err = s.ln.Close()
 	}
+	for conn := range s.activeConns {
+		_ = conn.Close()
+	}
+	s.mu.Unlock()
 	s.conns.Wait()
 	return err
 }

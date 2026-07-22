@@ -1,8 +1,19 @@
+x-database-environment: &database_environment
+  DATABASE_PATH: /data/state/tasks.db
+
+x-broker-environment: &broker_environment
+  BROKER_HOST: ${BROKER_HOST:-warrenmq}
+  BROKER_USERNAME_FILE: /run/secrets/broker_username
+  BROKER_PASSWORD_FILE: /run/secrets/broker_password
+
 services:
   warrenmq:
     build:
       context: ../..
       dockerfile: docker/Dockerfile
+      target: ${BROKER_BUILD_TARGET:-production}
+      args:
+        GO_BUILD_TAGS: ${BROKER_GO_BUILD_TAGS:-}
     command: ["-config", "/etc/warrenmq/production.yaml"]
     configs:
       - source: broker_config
@@ -13,45 +24,79 @@ services:
       - management_username
       - management_password
     volumes:
-      - broker-data:/var/lib/warrenmq/data
+      - broker-data:/var/lib/warrenmq
+      - qualification-checkpoints:/qualification
+    environment:
+      WARRENMQ_QUALIFICATION_CHECKPOINT_DIR: ${BROKER_QUALIFICATION_CHECKPOINT_DIR:-}
     networks: [backend]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/warrenmq-cli", "-addr", "http://127.0.0.1:15672", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
     restart: unless-stopped
 
   topology:
     build: .
     command: ["python", "init_topology.py"]
-    environment: &application_environment
-      BROKER_HOST: warrenmq
-      BROKER_USERNAME_FILE: /run/secrets/broker_username
-      BROKER_PASSWORD_FILE: /run/secrets/broker_password
-      DATABASE_PATH: /data/tasks.db
+    environment: *broker_environment
     secrets: [broker_username, broker_password]
-    depends_on: [warrenmq]
+    depends_on:
+      warrenmq:
+        condition: service_healthy
     networks: [backend]
     restart: on-failure
 
   flask:
     build: .
-    environment: *application_environment
-    secrets: [broker_username, broker_password]
-    depends_on:
-      topology:
-        condition: service_completed_successfully
-    volumes: [application-data:/data]
+    environment: *database_environment
+    volumes:
+      - application-data:/data
+      - qualification-checkpoints:/qualification
     networks: [backend, ingress]
     ports: ["127.0.0.1:8000:8000"]
     restart: unless-stopped
 
   celery:
-    build: .
-    command: ["celery", "-A", "celery_app.celery", "worker", "-Q", "tasks", "--concurrency=1", "--loglevel=INFO"]
-    environment: *application_environment
+    build:
+      context: .
+      target: ${CELERY_BUILD_TARGET:-production}
+    command: ["celery", "-A", "celery_app.celery", "worker", "-Q", "tasks", "--concurrency=1", "--without-mingle", "--without-gossip", "--loglevel=INFO"]
+    environment:
+      <<: [*database_environment, *broker_environment]
+      QUALIFICATION_CHECKPOINT_DIR: ${QUALIFICATION_CHECKPOINT_DIR:-}
+      WARRENMQ_QUALIFICATION: ${WARRENMQ_QUALIFICATION:-0}
     secrets: [broker_username, broker_password]
+    depends_on:
+      topology:
+        condition: service_completed_successfully
+    volumes:
+      - application-data:/data
+      - qualification-checkpoints:/qualification
+    networks: [backend]
+    restart: unless-stopped
+
+  outbox:
+    build: .
+    command: ["python", "outbox.py"]
+    environment:
+      <<: [*database_environment, *broker_environment]
+      OUTBOX_METRICS_USERNAME_FILE: /run/secrets/management_username
+      OUTBOX_METRICS_PASSWORD_FILE: /run/secrets/management_password
+      OUTBOX_TASK_NAME: ${OUTBOX_TASK_NAME:-tasks.apply_business_effect}
+    secrets: [broker_username, broker_password, management_username, management_password]
     depends_on:
       topology:
         condition: service_completed_successfully
     volumes: [application-data:/data]
     networks: [backend]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9108/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
     restart: unless-stopped
 
   management-proxy:
@@ -62,6 +107,81 @@ services:
     ports: ["127.0.0.1:15672:15672"]
     restart: unless-stopped
 
+  toxiproxy:
+    profiles: [qualification]
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    command: ["-host=0.0.0.0"]
+    depends_on:
+      warrenmq:
+        condition: service_healthy
+    networks: [backend, administration]
+    ports:
+      - "127.0.0.1:5673:5672"
+      - "127.0.0.1:8474:8474"
+    restart: unless-stopped
+
+  backup:
+    profiles: [operations]
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile
+    entrypoint: ["/usr/local/bin/warrenmq-tool"]
+    user: "0:0"
+    command:
+      - bundle-backup
+      - -broker-data
+      - /broker/data
+      - -application-db
+      - /application/state/tasks.db
+      - -output
+      - /backups/${BACKUP_FILENAME:-warrenmq-system-backup.tar.gz}
+    volumes:
+      - broker-data:/broker
+      - application-data:/application
+      - ${BACKUP_DIRECTORY:-./backups}:/backups
+    networks: []
+    restart: "no"
+
+  verify-backup:
+    profiles: [operations]
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile
+    entrypoint: ["/usr/local/bin/warrenmq-tool"]
+    user: "0:0"
+    command:
+      - bundle-verify
+      - -archive
+      - /backups/${BACKUP_FILENAME:-warrenmq-system-backup.tar.gz}
+    volumes:
+      - ${BACKUP_DIRECTORY:-./backups}:/backups:ro
+    networks: []
+    restart: "no"
+
+  restore-backup:
+    profiles: [operations]
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile
+      target: qualification
+    user: "0:0"
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        mkdir -p /broker/data /application/state &&
+        /usr/local/bin/warrenmq-tool bundle-restore
+        -archive /backups/${BACKUP_FILENAME:-warrenmq-system-backup.tar.gz}
+        -broker-target /broker/data
+        -application-target /application/state &&
+        chown -R 65532:65532 /broker/data &&
+        chown -R 10001:10001 /application/state
+    volumes:
+      - broker-data:/broker
+      - application-data:/application
+      - ${BACKUP_DIRECTORY:-./backups}:/backups:ro
+    networks: []
+    restart: "no"
+
 networks:
   backend:
     internal: true
@@ -71,6 +191,7 @@ networks:
 volumes:
   broker-data:
   application-data:
+  qualification-checkpoints:
 
 configs:
   broker_config:

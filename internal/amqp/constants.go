@@ -115,3 +115,24 @@ const (
 	ExchangeTopic   = "topic"
 	ExchangeHeaders = "headers"
 )
+
+// AMQP 0-9-1 Reply / Error codes.
+const (
+	ReplySuccess            = 200
+	ReplyContentTooLarge    = 311
+	ReplyNoRoute            = 312
+	ReplyNoConsumers        = 313
+	ReplyAccessRefused      = 403
+	ReplyNotFound           = 404
+	ReplyResourceLocked     = 405
+	ReplyPreconditionFailed = 406
+	ReplyFrameError         = 501
+	ReplySyntaxError        = 502
+	ReplyCommandInvalid     = 503
+	ReplyChannelError       = 504
+	ReplyUnexpectedFrame    = 505
+	ReplyResourceError      = 506
+	ReplyNotAllowed         = 530
+	ReplyNotImplemented     = 540
+	ReplyInternalError      = 541
+)
